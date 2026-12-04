@@ -325,6 +325,13 @@ internal fun SettingsScreenContent(
                     checked = recreationGuidance,
                     onCheckedChange = onRecreationGuidanceChanged
                 )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.settings_recreation_guidance_description),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SameViewSettingsSecondaryText,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
                 if (showLocationPermissionDeniedHint) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(

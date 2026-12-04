@@ -115,8 +115,9 @@
     <string name="settings_auto_open_compare_after_capture">Auto-open compare after capture</string>
     <string name="settings_gps_guidance_title">Location guidance</string>
     <string name="settings_recreation_guidance">Show reference location</string>
+    <string name="settings_recreation_guidance_description">Shows the distance to where the reference photo was taken. When available, GPS data is also saved in the photo and comparison when taking a picture.</string>
     <string name="settings_recreation_guidance_rationale_title">Location access</string>
-    <string name="settings_recreation_guidance_rationale_message">SameView uses your location to show approximately how far and in which direction the original photo location is. Your location is never shared or uploaded.</string>
+    <string name="settings_recreation_guidance_rationale_message">SameView uses your location to show the distance and direction to where the reference photo was taken.\n\nIf a GPS location is available when taking a photo, it is also saved in the photo and its associated comparison.\n\nYour location data is processed locally. Photos and backups you share yourself may contain this data.</string>
     <string name="settings_recreation_guidance_rationale_confirm">Continue</string>
     <string name="settings_recreation_guidance_rationale_cancel">Cancel</string>
     <string name="settings_recreation_guidance_permission_denied">Precise location access required. Grant access in system Settings.</string>

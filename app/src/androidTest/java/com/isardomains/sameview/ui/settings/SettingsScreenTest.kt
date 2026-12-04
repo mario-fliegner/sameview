@@ -311,6 +311,7 @@ class SettingsScreenTest {
         )
 
         composeRule.onNodeWithText(context.getString(R.string.settings_recreation_guidance_permission_missing_hint))
+            .performScrollTo()
             .assertIsDisplayed()
         composeRule.onNodeWithTag("settings_recreation_guidance_grant_permission")
             .performScrollTo()
@@ -342,6 +343,48 @@ class SettingsScreenTest {
         composeRule.waitForIdle()
 
         assertEquals(true, received)
+    }
+
+    @Test
+    fun recreationGuidanceDescription_visible_whenOff() {
+        setContent(recreationGuidance = false)
+
+        composeRule.onNodeWithText(context.getString(R.string.settings_recreation_guidance_description))
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun recreationGuidanceDescription_visible_whenOn() {
+        setContent(recreationGuidance = true)
+
+        composeRule.onNodeWithText(context.getString(R.string.settings_recreation_guidance_description))
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun recreationGuidanceDescription_visible_whenOnAndPermissionMissing() {
+        setContent(
+            recreationGuidance = true,
+            showRecreationGuidanceMissingPermissionHint = true
+        )
+
+        composeRule.onNodeWithText(context.getString(R.string.settings_recreation_guidance_description))
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun recreationGuidanceDescription_visible_whenPermissionDenied() {
+        setContent(
+            recreationGuidance = false,
+            showLocationPermissionDeniedHint = true
+        )
+
+        composeRule.onNodeWithText(context.getString(R.string.settings_recreation_guidance_description))
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 
     @Test

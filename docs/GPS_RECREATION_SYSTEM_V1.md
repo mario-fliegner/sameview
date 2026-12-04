@@ -117,8 +117,11 @@ Permission is requested when the user first enables "Recreation guidance" in Set
 
 **Request flow:**
 1. User taps "Recreation guidance" toggle → ON
-2. Pre-rationale dialog is shown before the system permission dialog:
-   *"SameView uses your location to help you find where the original photo was taken. Your location is never shared or uploaded."*
+2. Pre-rationale dialog is shown before the system permission dialog (`settings_recreation_guidance_rationale_message`; three paragraphs, EN shown; DE equivalent in `values-de/strings.xml`):
+   *"SameView uses your location to show the distance and direction to where the reference photo was taken.*
+   *If a GPS location is available when taking a photo, it is also saved in the photo and its associated comparison.*
+   *Your location data is processed locally. Photos and backups you share yourself may contain this data."*
+   The dialog discloses both uses of precise location: live guidance and automatic geotagging of captures (see §5). It is shown only while location permission is not yet granted; the persistent Settings description (§10) carries the same disclosure for users who already granted permission (Issue #9, 2026-12-04).
 3. System permission dialog follows (on Android 12+: "Precise location" vs "Approximate location" choice is shown)
 4. On permanent denial or "Approximate location only" selection: feature is silently unavailable; a brief non-modal explanation in the Settings entry communicates that precise location access is required
 
@@ -447,6 +450,10 @@ GPS updates stop when any of the following occurs:
 The GPS Recreation System is controlled by two settings.
 
 ### Recreation guidance (main toggle)
+
+**Label:** Show reference location
+
+**Description shown to user** (`settings_recreation_guidance_description`, displayed directly below the switch in the same style as the Live direction arrow description; always visible, independent of toggle state and permission status): Shows the distance to where the reference photo was taken. When available, GPS data is also saved in the photo and comparison when taking a picture. (Issue #9, 2026-12-04)
 
 **Default:** OFF
 

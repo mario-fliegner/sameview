@@ -110,8 +110,9 @@
     <string name="settings_auto_open_compare_after_capture">Vergleich nach Aufnahme automatisch öffnen</string>
     <string name="settings_gps_guidance_title">GPS-Führung</string>
     <string name="settings_recreation_guidance">Entfernung zum Aufnahmeort anzeigen</string>
+    <string name="settings_recreation_guidance_description">Zeigt die Entfernung zum Aufnahmeort des Referenzfotos an. Verfügbare GPS-Daten werden beim Fotografieren auch im Foto und im Vergleich gespeichert.</string>
     <string name="settings_recreation_guidance_rationale_title">Standortzugriff</string>
-    <string name="settings_recreation_guidance_rationale_message">SameView zeigt dir ungefähre Entfernung und Richtung zum Aufnahmeort des Referenzfotos an. Deine Standortdaten werden niemals geteilt oder hochgeladen.</string>
+    <string name="settings_recreation_guidance_rationale_message">SameView nutzt deinen Standort, um dir die Entfernung und Richtung zum Aufnahmeort des Referenzfotos anzuzeigen.\n\nIst beim Fotografieren eine GPS-Position verfügbar, wird diese auch im Foto und im zugehörigen Vergleich gespeichert.\n\nDeine Standortdaten werden lokal verarbeitet. Fotos und Sicherungen, die du selbst weitergibst, können diese Daten enthalten.</string>
     <string name="settings_recreation_guidance_rationale_confirm">Weiter</string>
     <string name="settings_recreation_guidance_rationale_cancel">Abbrechen</string>
     <string name="settings_recreation_guidance_permission_denied">Genauer Standortzugriff erforderlich. Bitte in den Systemeinstellungen erteilen.</string>
