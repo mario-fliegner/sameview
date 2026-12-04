@@ -40,16 +40,30 @@ open class LocationProvider internal constructor(
         } catch (_: Exception) { }
     }
 
+    /**
+     * Returns the cached last-known fix of a single [provider], or null. Never activates sensors.
+     * Freshness is not checked here; callers validate each candidate individually.
+     */
+    open fun getLastKnown(provider: String): Location? = try {
+        locationManager?.getLastKnownLocation(provider)
+    } catch (_: SecurityException) { null }
+    catch (_: IllegalArgumentException) { null }
+
+    /**
+     * Returns the newer of the cached GPS and NETWORK fixes, ordered by the monotonic
+     * [Location.getElapsedRealtimeNanos] (wall-clock [Location.getTime] is not monotonic).
+     * A fix without a valid monotonic timestamp never hides one that has one.
+     */
     open fun getLastKnown(): Location? {
-        val gps = try {
-            locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-        } catch (_: SecurityException) { null }
-        val net = try {
-            locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        } catch (_: SecurityException) { null }
-        catch (_: IllegalArgumentException) { null }
+        val gps = getLastKnown(LocationManager.GPS_PROVIDER)
+        val net = getLastKnown(LocationManager.NETWORK_PROVIDER)
         return when {
-            gps != null && net != null -> if (gps.time >= net.time) gps else net
+            gps != null && net != null -> when {
+                net.elapsedRealtimeNanos <= 0L -> gps
+                gps.elapsedRealtimeNanos <= 0L -> net
+                gps.elapsedRealtimeNanos >= net.elapsedRealtimeNanos -> gps
+                else -> net
+            }
             gps != null -> gps
             else -> net
         }

@@ -115,10 +115,15 @@ class LocationProviderTest {
 
     // --- getLastKnown ---
 
+    private fun loc(elapsedNanos: Long, timeMs: Long = 0L): Location = mock<Location>().also {
+        whenever(it.elapsedRealtimeNanos).thenReturn(elapsedNanos)
+        whenever(it.time).thenReturn(timeMs)
+    }
+
     @Test
     fun getLastKnown_returnsGps_whenGpsIsFresher() {
-        val gpsLoc = mock<Location>().also { whenever(it.time).thenReturn(2000L) }
-        val netLoc = mock<Location>().also { whenever(it.time).thenReturn(1000L) }
+        val gpsLoc = loc(elapsedNanos = 2_000L)
+        val netLoc = loc(elapsedNanos = 1_000L)
         whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
         whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
 
@@ -127,12 +132,61 @@ class LocationProviderTest {
 
     @Test
     fun getLastKnown_returnsNetwork_whenNetworkIsFresher() {
-        val gpsLoc = mock<Location>().also { whenever(it.time).thenReturn(1000L) }
-        val netLoc = mock<Location>().also { whenever(it.time).thenReturn(2000L) }
+        val gpsLoc = loc(elapsedNanos = 1_000L)
+        val netLoc = loc(elapsedNanos = 2_000L)
         whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
         whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
 
         assertEquals(netLoc, provider.getLastKnown())
+    }
+
+    @Test
+    fun getLastKnown_ordersByMonotonicTime_notWallClock() {
+        // Wall-clock time says GPS is newer (e.g. after a system clock change); the monotonic
+        // elapsed realtime says NETWORK is newer. Monotonic time must win.
+        val gpsLoc = loc(elapsedNanos = 1_000L, timeMs = 9_000_000L)
+        val netLoc = loc(elapsedNanos = 2_000L, timeMs = 1_000L)
+        whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
+        whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
+
+        assertEquals(netLoc, provider.getLastKnown())
+    }
+
+    @Test
+    fun getLastKnown_invalidTimestamp_doesNotHideValidFix() {
+        val gpsLoc = loc(elapsedNanos = 0L, timeMs = 9_000_000L)
+        val netLoc = loc(elapsedNanos = 2_000L)
+        whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
+        whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
+
+        assertEquals(netLoc, provider.getLastKnown())
+    }
+
+    @Test
+    fun getLastKnownForProvider_returnsThatProvidersFix() {
+        val gpsLoc = loc(elapsedNanos = 1_000L)
+        val netLoc = loc(elapsedNanos = 2_000L)
+        whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
+        whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
+
+        assertEquals(gpsLoc, provider.getLastKnown(LocationManager.GPS_PROVIDER))
+        assertEquals(netLoc, provider.getLastKnown(LocationManager.NETWORK_PROVIDER))
+    }
+
+    @Test
+    fun getLastKnownForProvider_returnsNull_onSecurityOrIllegalArgumentException() {
+        whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER))
+            .doThrow(SecurityException())
+        whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER))
+            .doThrow(IllegalArgumentException())
+
+        assertNull(provider.getLastKnown(LocationManager.GPS_PROVIDER))
+        assertNull(provider.getLastKnown(LocationManager.NETWORK_PROVIDER))
+    }
+
+    @Test
+    fun getLastKnownForProvider_whenNullManager_returnsNull() {
+        assertNull(LocationProvider(null as LocationManager?).getLastKnown(LocationManager.GPS_PROVIDER))
     }
 
     @Test
@@ -172,12 +226,12 @@ class LocationProviderTest {
 
     @Test
     fun getLastKnown_returnsGpsEqualTime_preferredOverNetwork() {
-        val gpsLoc = mock<Location>().also { whenever(it.time).thenReturn(1000L) }
-        val netLoc = mock<Location>().also { whenever(it.time).thenReturn(1000L) }
+        val gpsLoc = loc(elapsedNanos = 1_000L)
+        val netLoc = loc(elapsedNanos = 1_000L)
         whenever(locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)).thenReturn(gpsLoc)
         whenever(locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)).thenReturn(netLoc)
 
-        // equal timestamps → GPS wins (gps.time >= net.time)
+        // equal monotonic timestamps → GPS wins
         assertEquals(gpsLoc, provider.getLastKnown())
     }
 }

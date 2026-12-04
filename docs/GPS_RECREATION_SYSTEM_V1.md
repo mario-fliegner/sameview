@@ -207,7 +207,7 @@ GPS fields are optional. Missing fields are valid state. Parsers must not fail o
 }
 ```
 
-`captureLocation` is present when GPS was active and a fix was available at capture time.
+`captureLocation` is present when GPS was active and a fresh fix (see §6 "Location Freshness Contract") was available at the capture trigger.
 
 `referenceLocation` is present when the reference image contained GPS EXIF data that was successfully extracted.
 
@@ -232,6 +232,25 @@ The absence of `referenceLocation` in `metadata.json` is not an error condition.
 ## Freeze Principle
 
 At the moment the user triggers capture, the current GPS fix is frozen into an immutable `GpsSnapshot`. This is analogous to how `CaptureSessionSnapshot` freezes overlay geometry — both represent the exact state at the shutter moment.
+
+The freeze happens in `CameraViewModel.tryStartCapture()`, the actual capture trigger, and only for an accepted capture. The frozen snapshot travels immutably with the capture's `CaptureToken` to the save pipeline (`onPhotoCaptured`), so CameraX processing delays, newer GPS updates, or GPS lifecycle changes (e.g. the screen pausing) during processing cannot alter it. Token ids are never reused; a rejected, interrupted, or failed capture never passes its snapshot to another capture. If Recreation Guidance is switched OFF between the trigger and the save, the snapshot is dropped (no GPS written), as before.
+
+Only a fresh fix is frozen. If no fresh fix is available at the trigger, `gpsSnapshot` is null and the capture is saved without GPS EXIF and without `captureLocation`.
+
+## Location Freshness Contract
+
+(Issue #11, 2026-12-04.) A device location fix is used — for guidance display and for capture-time geotagging alike — only while it is fresh:
+
+- **Time base:** the monotonic `Location.getElapsedRealtimeNanos()`, compared with `SystemClock.elapsedRealtimeNanos()`. Wall-clock `Location.getTime()` is never used for freshness because it is not monotonic (system clock changes would corrupt it). `getTime()` remains the source of `fixTimestampMs` and the EXIF GPS date/time.
+- **Maximum age: 30 seconds.** A fix is fresh when `0 ≤ age ≤ 30 s`; exactly 30 s is fresh, 30 s + 1 ns is stale. 30 s matches Android's own definition of a "current" location (`MAX_CURRENT_LOCATION_AGE_MS` in AOSP `LocationProviderManager`) and covers several 8 s update intervals.
+- **Invalid timestamps:** a fix with `elapsedRealtimeNanos ≤ 0`, or one in the future relative to the clock (e.g. from before a reboot), is never fresh. Each provider's candidate is validated individually, so an invalid or stale candidate never hides a valid one from the other provider.
+- **Initial value:** a `getLastKnownLocation()` fix is used as the starting value only if it is fresh (newer of the fresh GPS/NETWORK fixes).
+- **Live updates:** an update is accepted only if it is fresh and strictly newer than the current fix; an older fix never replaces a newer valid one. Callbacks arriving after GPS deactivation are ignored.
+- **Cache-based refresh:** with the 3 m minimum update distance, a stationary device may receive no callbacks for minutes although the provider keeps producing fixes; Android still updates the provider-wide last-known location (verified on a Samsung S23, Android 17, 2026-12-04). When the current fix expires, SameView reads the provider caches (read only; no additional fixes are ever requested): a fresh fix from the same provider is preferred, otherwise a fresh fix from the other provider is used. The same refresh is applied at the capture trigger when the current fix is stale.
+- **Neutral without a fresh fix:** if no fresh fix is available after expiry, the current fix is discarded and the guidance chip returns to the neutral state (§8 "Fix Lost").
+- **Recovery:** while no fresh fix is available, the caches are re-checked at the existing update interval (8 s), so guidance recovers even when the minimum update distance suppresses the next callback.
+- **Scope of cache access:** expiry and recovery checks run only while GPS is active; before any cache access, the four activation conditions (§9) are re-evaluated, including a live permission check. If a condition no longer holds, GPS is deactivated instead. A single expiry/recovery job exists at a time; it is cancelled on deactivation, work from an earlier activation is discarded, and it never runs with zero delay.
+- **Unchanged:** accuracy rules (§7 Proximity Color Model, §8), the update parameters (§9), the activation conditions, permissions, and privacy boundaries. Freshness is independent of accuracy; no accuracy restriction applies to geotagging.
 
 ## Why Freezing is Necessary
 
@@ -331,7 +350,7 @@ Rationale: When GPS accuracy is ±10m, a distance reading of 15m is within measu
 `distance > 100m`, and `accuracyMeters ≤ 100m`
 
 **Neutral** (no color, inactive presentation):
-`accuracyMeters > 100m`, or no GPS fix available, or fix is significantly stale
+`accuracyMeters > 100m`, or no GPS fix available, or no fresh fix available (older than 30 s; see §6 "Location Freshness Contract")
 
 ## UI Update Behavior and Stability Rules
 
@@ -389,6 +408,8 @@ Full guidance chip: bearing arrow (suppressed when distance < 15–20m) + distan
 
 The chip transitions back to neutral/inactive presentation. No alert or "GPS lost" text. Silent transition using the defined fade behavior. If the user returns to GPS coverage, the chip transitions back to the informative state when a new qualifying fix arrives.
 
+"Fix lost" is determined by freshness, not by missing callbacks (§6 "Location Freshness Contract"): the chip becomes neutral once the current fix is older than 30 s and neither provider cache holds a fresh fix. A fresh fix delivered through the provider cache (without a callback) restores the informative state within one update interval.
+
 ## What Is Never Shown
 
 - "GPS weak" or "GPS signal lost" banners or persistent messages
@@ -435,7 +456,7 @@ GPS updates stop when any of the following occurs:
 
 - Minimum time interval between updates: 8000–10000ms
 - Minimum distance threshold: 3–5m (updates only when the user has meaningfully moved)
-- Initial value: `LocationManager.getLastKnownLocation()` is used as an immediate starting value before the first live update arrives
+- Initial value: `LocationManager.getLastKnownLocation()` is used as an immediate starting value before the first live update arrives, only if that fix is fresh (§6 "Location Freshness Contract")
 
 ## No Background Location
 
@@ -470,8 +491,8 @@ The GPS Recreation System is controlled by two settings.
 **When ON:**
 
 - GPS activates when all lifecycle conditions are met (see section 9)
-- New captures receive GPS EXIF when a fix is available at capture time
-- `metadata.json` receives `captureLocation` when a fix is available
+- New captures receive GPS EXIF when a fresh fix is available at capture time (§6)
+- `metadata.json` receives `captureLocation` when a fresh fix is available
 - Guidance chip is available on CameraScreen when reference GPS exists and current fix is available
 - Live direction arrow sub-toggle becomes active
 
@@ -543,7 +564,7 @@ GPS Recreation is entirely local and offline. The following rules govern GPS Rec
 - Session data (including `metadata.json` with GPS fields) is excluded from Android Auto Backup and device transfer via existing `backup_rules.xml` and `data_extraction_rules.xml` exclusions covering the `sessions/` directory.
 - The "Recreation guidance" toggle gives the user complete control over whether the GPS chip is ever used.
 - Reading GPS EXIF from a reference image is a passive file metadata read that requires no location permission.
-- EXIF GPS in saved photos reflects only the capture location at the exact moment of shutter press.
+- EXIF GPS in saved photos reflects only the capture location at the exact moment of shutter press: only a fix that is fresh at the capture trigger (at most 30 s old, §6) is written; otherwise no GPS is written.
 
 ## Hosted Comparison exception
 

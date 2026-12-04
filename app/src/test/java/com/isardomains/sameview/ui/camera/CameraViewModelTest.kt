@@ -20,10 +20,12 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -45,6 +47,44 @@ class CameraViewModelTest {
 
     private companion object {
         const val CAPTURE_CALLBACK_TIMEOUT_MS = 15_000L
+        // Fixed monotonic "now" (1000 s since boot) used by GPS tests that do not advance time.
+        const val GPS_NOW_NANOS = 1_000_000_000_000L
+    }
+
+    /** A location mock with a valid monotonic timestamp: fresh at [GPS_NOW_NANOS] by default. */
+    private fun gpsFix(
+        provider: String = LocationManager.GPS_PROVIDER,
+        elapsedRealtimeNanos: Long = GPS_NOW_NANOS,
+        latitude: Double = 48.0,
+        longitude: Double = 11.0,
+        accuracy: Float = 10f,
+        timeMs: Long = 1_704_114_800_000L
+    ): Location = mock<Location>().also {
+        whenever(it.provider).thenReturn(provider)
+        whenever(it.elapsedRealtimeNanos).thenReturn(elapsedRealtimeNanos)
+        whenever(it.latitude).thenReturn(latitude)
+        whenever(it.longitude).thenReturn(longitude)
+        whenever(it.hasAccuracy()).thenReturn(true)
+        whenever(it.accuracy).thenReturn(accuracy)
+        whenever(it.hasAltitude()).thenReturn(false)
+        whenever(it.time).thenReturn(timeMs)
+    }
+
+    // ViewModels whose GPS may still be active when a test body ends.
+    private val gpsTestViewModels = mutableListOf<CameraViewModel>()
+
+    /**
+     * [runTest] for tests that can end with GPS active. While GPS is active the location freshness
+     * job intentionally keeps re-checking at the update interval, and [runTest] drains the shared
+     * virtual scheduler after the body; GPS is therefore deactivated (as on screen pause) first.
+     */
+    private fun runGpsTest(testBody: suspend TestScope.() -> Unit) = runTest {
+        try {
+            testBody()
+        } finally {
+            gpsTestViewModels.forEach { it.onCameraScreenInactive() }
+            gpsTestViewModels.clear()
+        }
     }
 
     private lateinit var viewModel: CameraViewModel
@@ -2396,7 +2436,8 @@ class CameraViewModelTest {
         recreationGuidance: Boolean = false,
         permissionGranted: Boolean = false,
         referenceHasGps: Boolean = false,
-        mockProvider: LocationProvider = mock()
+        mockProvider: LocationProvider = mock(),
+        elapsedRealtimeNanos: () -> Long = { GPS_NOW_NANOS }
     ): Pair<CameraViewModel, LocationProvider> {
         val metadata = if (referenceHasGps) {
             ReferenceImageMetadata(1080, 1920, 1080, 1920, null, gpsLatitude = 48.0, gpsLongitude = 11.0)
@@ -2409,8 +2450,9 @@ class CameraViewModelTest {
             { metadata },
             settingsRepoWithGps(recreationGuidance),
             locationProvider = mockProvider,
-            locationPermissionChecker = { permissionGranted }
-        )
+            locationPermissionChecker = { permissionGranted },
+            elapsedRealtimeNanos = elapsedRealtimeNanos
+        ).also(gpsTestViewModels::add)
         return Pair(vm, mockProvider)
     }
 
@@ -2426,7 +2468,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_started_whenAllFourConditionsMet() = runTest {
+    fun gps_started_whenAllFourConditionsMet() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2439,7 +2481,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_notStarted_whenRecreationGuidanceOff() = runTest {
+    fun gps_notStarted_whenRecreationGuidanceOff() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = false, permissionGranted = true, referenceHasGps = true
         )
@@ -2451,7 +2493,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_notStarted_whenPermissionNotGranted() = runTest {
+    fun gps_notStarted_whenPermissionNotGranted() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = false, referenceHasGps = true
         )
@@ -2463,7 +2505,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_notStarted_whenReferenceHasNoGps() = runTest {
+    fun gps_notStarted_whenReferenceHasNoGps() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = false
         )
@@ -2475,7 +2517,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_notStarted_whenReferenceNotLoaded() = runTest {
+    fun gps_notStarted_whenReferenceNotLoaded() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2531,7 +2573,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_stopped_whenReferenceRemoved() = runTest {
+    fun gps_stopped_whenReferenceRemoved() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2546,7 +2588,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_notDuplicated_onMultipleActiveCallsWhenAlreadyActive() = runTest {
+    fun gps_notDuplicated_onMultipleActiveCallsWhenAlreadyActive() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2561,7 +2603,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun currentLocation_updatedByLocationListenerCallback() = runTest {
+    fun currentLocation_updatedByLocationListenerCallback() = runGpsTest {
         // Verify that the LocationListener registered by the ViewModel propagates updates
         val capturedListeners = mutableListOf<android.location.LocationListener>()
         val fakeProvider = object : LocationProvider(null as LocationManager?) {
@@ -2578,14 +2620,15 @@ class CameraViewModelTest {
             mock(), UnconfinedTestDispatcher(), { metadata },
             settingsRepoWithGps(recreationGuidance = true),
             locationProvider = fakeProvider,
-            locationPermissionChecker = { true }
-        )
+            locationPermissionChecker = { true },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
+        ).also(gpsTestViewModels::add)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm.onCameraScreenActive()
         assertTrue(capturedListeners.size == 1)
 
-        val fakeLocation = mock<android.location.Location>()
+        val fakeLocation = gpsFix()
         capturedListeners.single().onLocationChanged(fakeLocation)
 
         assertEquals(fakeLocation, vm.currentLocation)
@@ -2606,12 +2649,13 @@ class CameraViewModelTest {
             mock(), UnconfinedTestDispatcher(), { metadata },
             settingsRepoWithGps(recreationGuidance = true),
             locationProvider = fakeProvider,
-            locationPermissionChecker = { true }
+            locationPermissionChecker = { true },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
         )
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm.onCameraScreenActive()
-        capturedListeners.single().onLocationChanged(mock<Location>())
+        capturedListeners.single().onLocationChanged(gpsFix())
         assertNotNull(vm.currentLocation)
 
         vm.onCameraScreenInactive()
@@ -2620,7 +2664,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun referenceHasGps_isFalse_whenMetadataHasNoCoordinates() = runTest {
+    fun referenceHasGps_isFalse_whenMetadataHasNoCoordinates() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = false
         )
@@ -2632,7 +2676,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun referenceHasGps_isTrue_whenMetadataHasCoordinates() = runTest {
+    fun referenceHasGps_isTrue_whenMetadataHasCoordinates() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2644,7 +2688,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gps_startsAfterUndo_whenRestoredReferenceHasGps() = runTest {
+    fun gps_startsAfterUndo_whenRestoredReferenceHasGps() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true
         )
@@ -2707,7 +2751,7 @@ class CameraViewModelTest {
             locationPermissionChecker = { permissionGranted },
             compassProvider = compassProvider,
             displayRotationProvider = { android.view.Surface.ROTATION_0 }
-        )
+        ).also(gpsTestViewModels::add)
         return Pair(vm, compassProvider)
     }
 
@@ -2722,7 +2766,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_started_whenAllConditionsMet() = runTest {
+    fun sensor_started_whenAllConditionsMet() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel()
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2732,7 +2776,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_notStarted_whenLiveDirectionArrowOff() = runTest {
+    fun sensor_notStarted_whenLiveDirectionArrowOff() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel(liveDirectionArrow = false)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2742,7 +2786,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_notStarted_whenRecreationGuidanceOff() = runTest {
+    fun sensor_notStarted_whenRecreationGuidanceOff() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel(recreationGuidance = false)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2752,7 +2796,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_notStarted_whenPermissionNotGranted() = runTest {
+    fun sensor_notStarted_whenPermissionNotGranted() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel(permissionGranted = false)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2762,7 +2806,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_notStarted_whenReferenceHasNoGps() = runTest {
+    fun sensor_notStarted_whenReferenceHasNoGps() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel(referenceHasGps = false)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2772,7 +2816,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_notStarted_whenSensorUnavailable() = runTest {
+    fun sensor_notStarted_whenSensorUnavailable() = runGpsTest {
         val unavailableCompass = TestCompassProvider(available = false)
         val (vm, _) = sensorViewModel(compassProvider = unavailableCompass)
         vm.onReferenceImageSelected(mock())
@@ -2796,7 +2840,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun sensor_stopped_whenReferenceRemoved() = runTest {
+    fun sensor_stopped_whenReferenceRemoved() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel()
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2810,7 +2854,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun currentAzimuth_updatedByCompassCallback() = runTest {
+    fun currentAzimuth_updatedByCompassCallback() = runGpsTest {
         val (vm, fakeCompass) = sensorViewModel()
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2836,7 +2880,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun bearingDegrees_isNull_whenSensorNotActive() = runTest {
+    fun bearingDegrees_isNull_whenSensorNotActive() = runGpsTest {
         val (vm, _) = sensorViewModel(liveDirectionArrow = false)
         val metadata = ReferenceImageMetadata(1080, 1920, 1080, 1920, null, gpsLatitude = 48.0, gpsLongitude = 11.0)
         val fakeProvider = object : LocationProvider(null as android.location.LocationManager?) {
@@ -2852,7 +2896,7 @@ class CameraViewModelTest {
             locationPermissionChecker = { true },
             compassProvider = TestCompassProvider(available = false),
             displayRotationProvider = { android.view.Surface.ROTATION_0 }
-        )
+        ).also(gpsTestViewModels::add)
         vm2.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm2.onCameraScreenActive()
@@ -2864,7 +2908,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun bearingDegrees_isDeviceRelative_whenSensorAndGpsActive() = runTest {
+    fun bearingDegrees_isDeviceRelative_whenSensorAndGpsActive() = runGpsTest {
         val fakeCompass = TestCompassProvider(available = true)
         val capturedListeners = mutableListOf<android.location.LocationListener>()
         val fakeLocationProvider = object : LocationProvider(null as android.location.LocationManager?) {
@@ -2884,8 +2928,9 @@ class CameraViewModelTest {
             locationProvider = fakeLocationProvider,
             locationPermissionChecker = { true },
             compassProvider = fakeCompass,
-            displayRotationProvider = { android.view.Surface.ROTATION_0 }
-        )
+            displayRotationProvider = { android.view.Surface.ROTATION_0 },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
+        ).also(gpsTestViewModels::add)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm.onCameraScreenActive()
@@ -2896,6 +2941,7 @@ class CameraViewModelTest {
         whenever(fakeLocation.longitude).thenReturn(11.0)
         whenever(fakeLocation.accuracy).thenReturn(10f)
         whenever(fakeLocation.time).thenReturn(System.currentTimeMillis())
+        whenever(fakeLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS)
         capturedListeners.single().onLocationChanged(fakeLocation)
 
         // Simulate sensor azimuth 0° (facing North)
@@ -2927,7 +2973,8 @@ class CameraViewModelTest {
             locationProvider = fakeLocationProvider,
             locationPermissionChecker = { true },
             compassProvider = fakeCompass,
-            displayRotationProvider = { android.view.Surface.ROTATION_0 }
+            displayRotationProvider = { android.view.Surface.ROTATION_0 },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
         )
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
@@ -2938,6 +2985,7 @@ class CameraViewModelTest {
         whenever(fakeLocation.longitude).thenReturn(11.0)
         whenever(fakeLocation.accuracy).thenReturn(10f)
         whenever(fakeLocation.time).thenReturn(System.currentTimeMillis())
+        whenever(fakeLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS)
         capturedListeners.single().onLocationChanged(fakeLocation)
         fakeCompass.simulateAzimuth(45f)
 
@@ -3095,7 +3143,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gpsGuidanceState_isNeutral_whenGpsStartsWithNoLastKnown() = runTest {
+    fun gpsGuidanceState_isNeutral_whenGpsStartsWithNoLastKnown() = runGpsTest {
         val mockProvider = mock<LocationProvider>()
         whenever(mockProvider.getLastKnown()).thenReturn(null)
         val (vm, _) = gpsViewModel(
@@ -3128,7 +3176,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gpsGuidanceState_becomesInformative_whenLocationArrivesWithGoodAccuracy() = runTest {
+    fun gpsGuidanceState_becomesInformative_whenLocationArrivesWithGoodAccuracy() = runGpsTest {
         val capturedListeners = mutableListOf<android.location.LocationListener>()
         val fakeProvider = object : LocationProvider(null as LocationManager?) {
             override fun startUpdates(listener: android.location.LocationListener) {
@@ -3143,8 +3191,9 @@ class CameraViewModelTest {
             mock(), UnconfinedTestDispatcher(), { metadata },
             settingsRepoWithGps(recreationGuidance = true),
             locationProvider = fakeProvider,
-            locationPermissionChecker = { true }
-        )
+            locationPermissionChecker = { true },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
+        ).also(gpsTestViewModels::add)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm.onCameraScreenActive()
@@ -3154,13 +3203,14 @@ class CameraViewModelTest {
         whenever(fakeLocation.latitude).thenReturn(48.0)
         whenever(fakeLocation.longitude).thenReturn(11.0)
         whenever(fakeLocation.accuracy).thenReturn(10f)
+        whenever(fakeLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS)
         capturedListeners.single().onLocationChanged(fakeLocation)
 
         assertTrue(vm.uiState.value.gpsGuidanceState is GpsGuidanceState.Informative)
     }
 
     @Test
-    fun gpsGuidanceState_remainsHidden_whenPermissionNotGranted() = runTest {
+    fun gpsGuidanceState_remainsHidden_whenPermissionNotGranted() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = false, referenceHasGps = true
         )
@@ -3173,7 +3223,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gpsGuidanceState_remainsHidden_whenReferenceHasNoGps() = runTest {
+    fun gpsGuidanceState_remainsHidden_whenReferenceHasNoGps() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = false
         )
@@ -3186,7 +3236,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun gpsGuidanceState_remainsHidden_whenRecreationGuidanceOff() = runTest {
+    fun gpsGuidanceState_remainsHidden_whenRecreationGuidanceOff() = runGpsTest {
         val (vm, _) = gpsViewModel(
             recreationGuidance = false, permissionGranted = true, referenceHasGps = true
         )
@@ -3229,7 +3279,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun onPhotoCaptured_snapshotGpsIsNull_whenNoLocationAvailable() = runTest {
+    fun onPhotoCaptured_snapshotGpsIsNull_whenNoLocationAvailable() = runGpsTest {
         val mockProvider = mock<LocationProvider>()
         whenever(mockProvider.getLastKnown()).thenReturn(null)
         val (vm, _) = gpsViewModel(
@@ -3250,7 +3300,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun onPhotoCaptured_snapshotGpsIsNotNull_whenGuidanceOnAndLocationAvailable() = runTest {
+    fun onPhotoCaptured_snapshotGpsIsNotNull_whenGuidanceOnAndLocationAvailable() = runGpsTest {
         val fixLocation = mock<Location>()
         whenever(fixLocation.latitude).thenReturn(48.0)
         whenever(fixLocation.longitude).thenReturn(11.5)
@@ -3259,9 +3309,10 @@ class CameraViewModelTest {
         whenever(fixLocation.accuracy).thenReturn(8.0f)
         whenever(fixLocation.provider).thenReturn("gps")
         whenever(fixLocation.time).thenReturn(1704114800000L)
+        whenever(fixLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS)
 
         val mockProvider = mock<LocationProvider>()
-        whenever(mockProvider.getLastKnown()).thenReturn(fixLocation)
+        whenever(mockProvider.getLastKnown(LocationManager.GPS_PROVIDER)).thenReturn(fixLocation)
 
         val (vm, _) = gpsViewModel(
             recreationGuidance = true, permissionGranted = true, referenceHasGps = true,
@@ -3285,7 +3336,7 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun onPhotoCaptured_snapshotGpsFreezesLocationAtCaptureTime() = runTest {
+    fun onPhotoCaptured_snapshotGpsFreezesLocationAtCaptureTime() = runGpsTest {
         val captureTimeLocation = mock<Location>()
         whenever(captureTimeLocation.latitude).thenReturn(48.0)
         whenever(captureTimeLocation.longitude).thenReturn(11.5)
@@ -3294,12 +3345,14 @@ class CameraViewModelTest {
         whenever(captureTimeLocation.accuracy).thenReturn(8.0f)
         whenever(captureTimeLocation.provider).thenReturn("gps")
         whenever(captureTimeLocation.time).thenReturn(1000L)
+        whenever(captureTimeLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS - 1_000_000_000L)
 
         val capturedListeners = mutableListOf<LocationListener>()
         val fakeProvider = object : LocationProvider(null as LocationManager?) {
             override fun startUpdates(listener: LocationListener) { capturedListeners.add(listener) }
             override fun stopUpdates(listener: LocationListener) {}
-            override fun getLastKnown(): Location = captureTimeLocation
+            override fun getLastKnown(provider: String): Location? =
+                if (provider == LocationManager.GPS_PROVIDER) captureTimeLocation else null
         }
 
         val metadata = ReferenceImageMetadata(1080, 1920, 1080, 1920, null,
@@ -3308,8 +3361,9 @@ class CameraViewModelTest {
             mock(), UnconfinedTestDispatcher(), { metadata },
             settingsRepoWithGps(recreationGuidance = true),
             locationProvider = fakeProvider,
-            locationPermissionChecker = { true }
-        )
+            locationPermissionChecker = { true },
+            elapsedRealtimeNanos = { GPS_NOW_NANOS }
+        ).also(gpsTestViewModels::add)
         vm.onReferenceImageSelected(mock())
         advanceUntilIdle()
         vm.onCameraScreenActive()
@@ -3329,6 +3383,7 @@ class CameraViewModelTest {
         whenever(newLocation.accuracy).thenReturn(5.0f)
         whenever(newLocation.provider).thenReturn("gps")
         whenever(newLocation.time).thenReturn(2000L)
+        whenever(newLocation.elapsedRealtimeNanos).thenReturn(GPS_NOW_NANOS)
         capturedListeners.single().onLocationChanged(newLocation)
 
         // Snapshot must still carry capture-time coordinates
@@ -3720,5 +3775,576 @@ class CameraViewModelTest {
         // The live var now reflects the updated setting (confirming flow wiring)
         assertEquals(true, vm.stripOriginalsMetadata)
         // A subsequent capture would use true as the frozen value
+    }
+
+    // --- Location freshness (Issue #11, GPS_RECREATION_SYSTEM_V1.md §6) ---
+
+    /** Fake provider exposing per-provider caches and counting every cache access. */
+    private class FreshnessTestLocationProvider : LocationProvider(null as LocationManager?) {
+        val listeners = mutableListOf<LocationListener>()
+        val cache = mutableMapOf<String, Location>()
+        var cacheReads = 0
+            private set
+        override fun startUpdates(listener: LocationListener) { listeners.add(listener) }
+        override fun stopUpdates(listener: LocationListener) { listeners.remove(listener) }
+        override fun getLastKnown(provider: String): Location? {
+            cacheReads++
+            return cache[provider]
+        }
+    }
+
+    private val freshnessMetadata = ReferenceImageMetadata(
+        1080, 1920, 1080, 1920, null, gpsLatitude = 48.001, gpsLongitude = 11.0
+    )
+
+    private val secondNanos = 1_000_000_000L
+    private val maxAgeNanos = LocationFreshness.MAX_FIX_AGE_NANOS
+
+    /** Monotonic clock driven by the shared virtual test scheduler (ms → ns). */
+    private fun TestScope.virtualClock(): () -> Long =
+        { GPS_NOW_NANOS + testScheduler.currentTime * 1_000_000L }
+
+    private fun TestScope.freshnessViewModel(
+        provider: FreshnessTestLocationProvider,
+        clock: () -> Long,
+        guidance: MutableStateFlow<Boolean> = MutableStateFlow(true),
+        permission: () -> Boolean = { true }
+    ): CameraViewModel {
+        val settings: SettingsRepository = mock {
+            on { gridType } doReturn flowOf(GridType.RULE_OF_THIRDS)
+            on { keepScreenOn } doReturn flowOf(true)
+            on { resetOverlayAfterCapture } doReturn flowOf(false)
+            on { autoOpenCompareAfterCapture } doReturn flowOf(false)
+            on { recreationGuidance } doReturn guidance
+            on { liveDirectionArrow } doReturn flowOf(false)
+            on { stripOriginalsMetadata } doReturn flowOf(false)
+        }
+        return CameraViewModel(
+            mock(), UnconfinedTestDispatcher(testScheduler), { freshnessMetadata }, settings,
+            locationProvider = provider,
+            locationPermissionChecker = permission,
+            elapsedRealtimeNanos = clock
+        ).also(gpsTestViewModels::add)
+    }
+
+    private fun TestScope.activateGps(vm: CameraViewModel) {
+        vm.onReferenceImageSelected(mock())
+        advanceUntilIdle() // no GPS freshness job exists before activation
+        vm.onCameraScreenActive()
+    }
+
+    private fun captureBitmap(): Bitmap = mock<Bitmap>().also {
+        whenever(it.width).thenReturn(1080)
+        whenever(it.height).thenReturn(1920)
+    }
+
+    private fun CameraViewModel.isInformative() =
+        uiState.value.gpsGuidanceState is GpsGuidanceState.Informative
+
+    // Initial last-known value
+
+    @Test
+    fun freshness_staleLastKnown_isNotUsed_andGuidanceIsNeutral() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        provider.cache[LocationManager.GPS_PROVIDER] =
+            gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - 7_200 * secondNanos) // 2 h old
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        assertTrue(vm.isGpsActive)
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_freshLastKnown_isUsed_andGuidanceIsInformative() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val fix = gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - 5 * secondNanos)
+        provider.cache[LocationManager.GPS_PROVIDER] = fix
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        assertEquals(fix, vm.currentLocation)
+        assertTrue(vm.isInformative())
+    }
+
+    @Test
+    fun freshness_lastKnownExactlyThirtySecondsOld_isUsed() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val fix = gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - maxAgeNanos)
+        provider.cache[LocationManager.GPS_PROVIDER] = fix
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        assertEquals(fix, vm.currentLocation)
+    }
+
+    @Test
+    fun freshness_lastKnownThirtySecondsPlusOneNanosecondOld_isNotUsed() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        provider.cache[LocationManager.GPS_PROVIDER] =
+            gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - maxAgeNanos - 1L)
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_invalidGpsTimestamp_doesNotHideValidNetworkFix() = runGpsTest {
+        for (invalid in listOf(0L, -1L, GPS_NOW_NANOS + secondNanos)) {
+            val provider = FreshnessTestLocationProvider()
+            provider.cache[LocationManager.GPS_PROVIDER] = gpsFix(elapsedRealtimeNanos = invalid)
+            val net = gpsFix(
+                provider = LocationManager.NETWORK_PROVIDER,
+                elapsedRealtimeNanos = GPS_NOW_NANOS - 2 * secondNanos
+            )
+            provider.cache[LocationManager.NETWORK_PROVIDER] = net
+            val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+            activateGps(vm)
+
+            assertEquals("invalid gps timestamp $invalid", net, vm.currentLocation)
+            // Deactivate before the next iteration drains the scheduler (advanceUntilIdle).
+            vm.onCameraScreenInactive()
+        }
+    }
+
+    // Incoming callbacks
+
+    @Test
+    fun freshness_staleCallback_isIgnored() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        provider.listeners.single().onLocationChanged(
+            gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - maxAgeNanos - 1L)
+        )
+
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_olderCallback_doesNotReplaceNewerFix() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+        val newer = gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - 1 * secondNanos)
+        val older = gpsFix(
+            provider = LocationManager.NETWORK_PROVIDER,
+            elapsedRealtimeNanos = GPS_NOW_NANOS - 5 * secondNanos
+        )
+        provider.listeners.single().onLocationChanged(newer)
+        provider.listeners.single().onLocationChanged(older)
+
+        assertEquals(newer, vm.currentLocation)
+    }
+
+    @Test
+    fun freshness_lateCallbackAfterDeactivation_doesNotReactivateGuidance() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+        val listener = provider.listeners.single()
+        vm.onCameraScreenInactive()
+
+        listener.onLocationChanged(gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS))
+
+        assertFalse(vm.isGpsActive)
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Hidden, vm.uiState.value.gpsGuidanceState)
+    }
+
+    // Expiry, refresh and recovery (virtual time)
+
+    @Test
+    fun freshness_liveFix_expiresAfterThirtySeconds_toNeutral() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        assertTrue(vm.isInformative())
+
+        advanceTimeBy(30_000L); runCurrent()
+        assertTrue("exactly 30 s old is still fresh", vm.isInformative())
+        assertNotNull(vm.currentLocation)
+
+        advanceTimeBy(1L); runCurrent()
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_expiry_refreshesFromSameProviderCache_beforeNewerOtherProvider() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+
+        advanceTimeBy(20_000L)
+        val cachedGps = gpsFix(elapsedRealtimeNanos = clock())
+        provider.cache[LocationManager.GPS_PROVIDER] = cachedGps
+        advanceTimeBy(5_000L)
+        provider.cache[LocationManager.NETWORK_PROVIDER] =
+            gpsFix(provider = LocationManager.NETWORK_PROVIDER, elapsedRealtimeNanos = clock())
+        advanceTimeBy(5_001L); runCurrent() // first fix expires at 30_001 ms
+
+        assertEquals(cachedGps, vm.currentLocation)
+        assertTrue(vm.isInformative())
+    }
+
+    @Test
+    fun freshness_expiry_fallsBackToOtherProvider_whenSameProviderCacheIsStale() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        val first = gpsFix(elapsedRealtimeNanos = clock())
+        provider.listeners.single().onLocationChanged(first)
+        provider.cache[LocationManager.GPS_PROVIDER] = first // GPS cache never refreshes
+
+        advanceTimeBy(20_000L)
+        val net = gpsFix(provider = LocationManager.NETWORK_PROVIDER, elapsedRealtimeNanos = clock())
+        provider.cache[LocationManager.NETWORK_PROVIDER] = net
+        advanceTimeBy(10_001L); runCurrent()
+
+        assertEquals(net, vm.currentLocation)
+        assertTrue(vm.isInformative())
+    }
+
+    @Test
+    fun freshness_expiry_invalidPreferredCandidate_doesNotHideValidOtherProvider() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        provider.cache[LocationManager.GPS_PROVIDER] = gpsFix(elapsedRealtimeNanos = 0L)
+
+        advanceTimeBy(25_000L)
+        val net = gpsFix(provider = LocationManager.NETWORK_PROVIDER, elapsedRealtimeNanos = clock())
+        provider.cache[LocationManager.NETWORK_PROVIDER] = net
+        advanceTimeBy(5_001L); runCurrent()
+
+        assertEquals(net, vm.currentLocation)
+    }
+
+    @Test
+    fun freshness_recoversAfterExpiry_withoutLocationCallback() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        advanceTimeBy(30_001L); runCurrent()
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+
+        // Availability recovers while stationary: the cache gets a fresh fix, but the minimum
+        // update distance suppresses the callback. Next recovery check is at 30_001 + 8_000 ms.
+        advanceTimeBy(5_000L)
+        val recovered = gpsFix(elapsedRealtimeNanos = clock())
+        provider.cache[LocationManager.GPS_PROVIDER] = recovered
+        advanceTimeBy(2_999L); runCurrent()
+        assertEquals("not before the 8 s cadence", GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+
+        advanceTimeBy(1L); runCurrent()
+        assertEquals(recovered, vm.currentLocation)
+        assertTrue(vm.isInformative())
+    }
+
+    @Test
+    fun freshness_recoveryPolling_usesUpdateIntervalCadence_withSingleJob() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        // Repeated callbacks and activation calls must not create additional jobs.
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        vm.onCameraScreenActive()
+        advanceTimeBy(30_001L); runCurrent()
+        val readsAfterExpiry = provider.cacheReads
+
+        advanceTimeBy(80_000L); runCurrent()
+
+        // 10 checks at 8 s intervals, each reading both provider caches exactly once.
+        assertEquals(20, provider.cacheReads - readsAfterExpiry)
+        assertEquals(8_000L, LocationProvider.MIN_INTERVAL_MS)
+    }
+
+    @Test
+    fun freshness_noCacheAccess_afterGpsDeactivation() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        advanceTimeBy(10_000L)
+        vm.onCameraScreenInactive()
+        val readsAtStop = provider.cacheReads
+
+        advanceTimeBy(600_000L); runCurrent()
+
+        assertEquals(readsAtStop, provider.cacheReads)
+        assertEquals(GpsGuidanceState.Hidden, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_jobFromPreviousActivation_isDiscarded() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        val vm = freshnessViewModel(provider, clock)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        advanceTimeBy(10_000L)
+        vm.onCameraScreenInactive()
+        advanceTimeBy(5_000L)
+        vm.onCameraScreenActive() // new activation at 15 s; caches empty
+        val readsAfterRestart = provider.cacheReads
+
+        advanceTimeBy(16_001L); runCurrent() // old expiry (30_001 ms) passes
+
+        // Only the new activation's recovery checks ran (15 s + 8 s, 15 s + 16 s ... ≤ 31 s → 2 checks).
+        assertEquals(4, provider.cacheReads - readsAfterRestart)
+        assertTrue(vm.isGpsActive)
+        assertEquals(GpsGuidanceState.Neutral, vm.uiState.value.gpsGuidanceState)
+    }
+
+    @Test
+    fun freshness_permissionRevoked_detectedByCheck_stopsGpsWithoutCacheAccess() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val clock = virtualClock()
+        var permissionGranted = true
+        val vm = freshnessViewModel(provider, clock, permission = { permissionGranted })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = clock()))
+        permissionGranted = false
+        val readsBefore = provider.cacheReads
+
+        advanceTimeBy(30_001L); runCurrent()
+
+        assertFalse(vm.isGpsActive)
+        assertNull(vm.currentLocation)
+        assertEquals(GpsGuidanceState.Hidden, vm.uiState.value.gpsGuidanceState)
+        assertEquals(readsBefore, provider.cacheReads)
+    }
+
+    // Capture: freeze at the trigger (tryStartCapture), transported by CaptureToken
+
+    @Test
+    fun capture_withStaleLastKnownBeforeFirstFix_hasNoGeotag() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        provider.cache[LocationManager.GPS_PROVIDER] =
+            gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS - 7_200 * secondNanos)
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+
+        val token = vm.tryStartCapture()!!
+        assertNull(token.gpsSnapshot)
+        vm.onPhotoCaptured(token, captureBitmap(), 0)
+
+        assertNotNull(vm.lastCaptureSnapshot)
+        assertNull(vm.lastCaptureSnapshot?.gpsSnapshot)
+    }
+
+    @Test
+    fun capture_afterLiveFix_isGeotagged_withOriginalFixTime() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(
+            gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS, latitude = 48.5, longitude = 11.5, timeMs = 1_704_000_000_123L)
+        )
+
+        val token = vm.tryStartCapture()!!
+        vm.onPhotoCaptured(token, captureBitmap(), 0)
+
+        val gps = vm.lastCaptureSnapshot?.gpsSnapshot
+        assertNotNull(gps)
+        assertEquals(48.5, gps!!.latitude, 0.0)
+        assertEquals(11.5, gps.longitude, 0.0)
+        assertEquals(1_704_000_000_123L, gps.fixTimestampMs)
+        assertEquals(10f, gps.accuracyMeters!!, 0f)
+    }
+
+    @Test
+    fun capture_freshnessBoundary_exactlyThirtySecondsGeotagged_onePastIsNot() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS))
+
+        now = GPS_NOW_NANOS + maxAgeNanos
+        assertNotNull(vm.tryStartCapture()!!.gpsSnapshot)
+        vm.onCaptureInterrupted()
+
+        now = GPS_NOW_NANOS + maxAgeNanos + 1L
+        assertNull(vm.tryStartCapture()!!.gpsSnapshot)
+    }
+
+    @Test
+    fun capture_staleCurrentFix_usesFreshCache_preferringSameProvider() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now))
+
+        now += 40 * secondNanos // current fix stale; the expiry job has not run yet
+        provider.cache[LocationManager.GPS_PROVIDER] =
+            gpsFix(elapsedRealtimeNanos = now - 3 * secondNanos, latitude = 47.1)
+        provider.cache[LocationManager.NETWORK_PROVIDER] = gpsFix(
+            provider = LocationManager.NETWORK_PROVIDER,
+            elapsedRealtimeNanos = now - 1 * secondNanos, latitude = 47.2
+        )
+
+        assertEquals(47.1, vm.tryStartCapture()!!.gpsSnapshot!!.latitude, 0.0)
+    }
+
+    @Test
+    fun capture_staleCurrentFix_noFreshCache_hasNoGeotag() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        val first = gpsFix(elapsedRealtimeNanos = now)
+        provider.listeners.single().onLocationChanged(first)
+        provider.cache[LocationManager.GPS_PROVIDER] = first
+
+        now += 31 * secondNanos
+
+        assertNull(vm.tryStartCapture()!!.gpsSnapshot)
+    }
+
+    @Test
+    fun capture_staleCurrentFix_permissionRevoked_noCacheAccess_noGeotag() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        var permissionGranted = true
+        val vm = freshnessViewModel(provider, clock = { now }, permission = { permissionGranted })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now))
+        now += 31 * secondNanos
+        provider.cache[LocationManager.GPS_PROVIDER] = gpsFix(elapsedRealtimeNanos = now)
+        permissionGranted = false
+        val readsBefore = provider.cacheReads
+
+        assertNull(vm.tryStartCapture()!!.gpsSnapshot)
+        assertEquals(readsBefore, provider.cacheReads)
+    }
+
+    @Test
+    fun capture_gpsInactive_noGeotag_andNoCacheAccess() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        provider.cache[LocationManager.GPS_PROVIDER] = gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS)
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS })
+        vm.onReferenceImageSelected(mock())
+        advanceUntilIdle()
+        // camera screen never active → GPS inactive
+
+        assertNull(vm.tryStartCapture()!!.gpsSnapshot)
+        assertEquals(0, provider.cacheReads)
+    }
+
+    @Test
+    fun capture_snapshotStable_acrossCameraXDelay_newFixAndLifecycleStop() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now, latitude = 48.0))
+
+        val token = vm.tryStartCapture()!!
+        // CameraX processing delay: time passes, a newer fix arrives, the screen pauses and GPS stops.
+        now += 5 * secondNanos
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now, latitude = 47.0))
+        advanceTimeBy(5_000L)
+        vm.onCameraScreenInactive()
+        assertFalse(vm.isGpsActive)
+
+        vm.onPhotoCaptured(token, captureBitmap(), 0)
+
+        assertEquals(48.0, vm.lastCaptureSnapshot?.gpsSnapshot!!.latitude, 0.0)
+    }
+
+    @Test
+    fun capture_guidanceDisabledDuringCapture_dropsSnapshot() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        val guidance = MutableStateFlow(true)
+        val vm = freshnessViewModel(provider, clock = { GPS_NOW_NANOS }, guidance = guidance)
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = GPS_NOW_NANOS))
+
+        val token = vm.tryStartCapture()!!
+        assertNotNull(token.gpsSnapshot)
+        guidance.value = false
+        runCurrent()
+        vm.onPhotoCaptured(token, captureBitmap(), 0)
+
+        assertNull(vm.lastCaptureSnapshot?.gpsSnapshot)
+        assertFalse(vm.lastCaptureSnapshot!!.recreationGuidanceEnabled)
+    }
+
+    @Test
+    fun capture_snapshotNotReused_afterCompletedCapture() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now))
+        val first = vm.tryStartCapture()!!
+        assertNotNull(first.gpsSnapshot)
+        vm.onPhotoCaptured(first, captureBitmap(), 0)
+        assertFalse(vm.uiState.value.isCaptureInProgress)
+
+        now += 31 * secondNanos
+        val second = vm.tryStartCapture()!!
+        assertNotEquals(first.id, second.id)
+        assertNull(second.gpsSnapshot)
+        vm.onPhotoCaptured(captureBitmap(), 0) // token-less overload resolves the active token
+
+        assertNull(vm.lastCaptureSnapshot?.gpsSnapshot)
+    }
+
+    @Test
+    fun capture_snapshotNotReused_afterInterruptedOrFailedCapture() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now))
+
+        assertNotNull(vm.tryStartCapture()!!.gpsSnapshot)
+        vm.onCaptureInterrupted()
+        assertNotNull(vm.tryStartCapture()!!.gpsSnapshot)
+        vm.onPhotoCaptureError()
+
+        now += 31 * secondNanos
+        val next = vm.tryStartCapture()!!
+        assertNull(next.gpsSnapshot)
+        vm.onPhotoCaptured(captureBitmap(), 0)
+        assertNull(vm.lastCaptureSnapshot?.gpsSnapshot)
+    }
+
+    @Test
+    fun capture_rejectedWhileInProgress_doesNotFreezeOrReplaceSnapshot() = runGpsTest {
+        val provider = FreshnessTestLocationProvider()
+        var now = GPS_NOW_NANOS
+        val vm = freshnessViewModel(provider, clock = { now })
+        activateGps(vm)
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now, latitude = 48.0))
+        val token = vm.tryStartCapture()!!
+
+        now += 1 * secondNanos
+        provider.listeners.single().onLocationChanged(gpsFix(elapsedRealtimeNanos = now, latitude = 47.0))
+        assertNull(vm.tryStartCapture())
+        vm.onPhotoCaptured(captureBitmap(), 0)
+
+        assertEquals(48.0, vm.lastCaptureSnapshot?.gpsSnapshot!!.latitude, 0.0)
+        assertEquals(token.gpsSnapshot, vm.lastCaptureSnapshot?.gpsSnapshot)
     }
 }

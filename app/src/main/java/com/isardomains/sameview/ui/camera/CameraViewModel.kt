@@ -14,6 +14,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.atomic.AtomicLong
 import androidx.annotation.StringRes
@@ -217,8 +218,16 @@ internal data class CaptureResult(
     val savedUri: Uri
 )
 
+/**
+ * Identifies one accepted capture operation.
+ *
+ * [gpsSnapshot] is frozen once in [CameraViewModel.tryStartCapture] at the actual capture
+ * trigger (GPS_RECREATION_SYSTEM_V1.md §6) and travels immutably with the token, so CameraX
+ * processing delays or GPS lifecycle changes cannot alter it. Token ids are never reused.
+ */
 internal data class CaptureToken(
-    val id: Long
+    val id: Long,
+    val gpsSnapshot: GpsSnapshot? = null
 )
 
 /**
@@ -275,6 +284,10 @@ class CameraViewModel @Inject constructor(
     private var captureWatchdogJob: Job? = null
     private val nextCaptureTokenId = AtomicLong(0L)
     private val activeCaptureTokenId = AtomicLong(NO_CAPTURE_TOKEN_ID)
+    // The token object of the active capture, so the token-less onPhotoCaptured overload uses
+    // the GPS snapshot frozen at the trigger. Cleared whenever the active capture ends.
+    @Volatile
+    private var activeCaptureToken: CaptureToken? = null
 
     // Privacy setting — whether to strip EXIF/GPS metadata from stored session originals.
     // Updated from DataStore via the init block; frozen to a local val at capture time.
@@ -300,6 +313,17 @@ class CameraViewModel @Inject constructor(
         private set
 
     private var locationProvider: LocationProvider = LocationProvider(context)
+
+    // Monotonic clock for location freshness (GPS_RECREATION_SYSTEM_V1.md §6); injectable in tests.
+    private var elapsedRealtimeNanosProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+
+    // Incremented on every GPS start and stop. Expiry/recovery work scheduled by an earlier
+    // activation compares its captured generation and is discarded.
+    private var gpsActivationGeneration = 0L
+
+    // The single expiry/recovery job: waits for the current fix to expire, or polls the
+    // provider caches at the update interval while no fresh fix is available. At most one exists.
+    private var locationFreshnessJob: Job? = null
 
     // Compass sensor state — active only when all six conditions are met (see updateSensorActivation)
     private var compassProvider: CompassProvider = CompassProvider(context)
@@ -334,12 +358,20 @@ class CameraViewModel @Inject constructor(
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            // A late callback after deactivation must not reactivate location processing.
+            if (!isGpsActive) return
+            val now = elapsedRealtimeNanosProvider()
             if (BuildConfig.DEBUG) {
-                val ageMs = System.currentTimeMillis() - location.time
+                val ageMs = (now - location.elapsedRealtimeNanos) / 1_000_000L
                 Log.d("SameView.GPS", "LocationUpdate: lat=${location.latitude} lon=${location.longitude} acc=${location.accuracy} provider=${location.provider} ageMs=$ageMs")
             }
+            if (!LocationFreshness.isFresh(location, now)) return
+            // An older fix never replaces a newer valid one.
+            val current = currentLocation
+            if (current != null && location.elapsedRealtimeNanos <= current.elapsedRealtimeNanos) return
             currentLocation = location
             recomputeGuidanceState(location)
+            scheduleLocationFreshnessCheck()
         }
         @Suppress("OVERRIDE_DEPRECATION")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -375,8 +407,12 @@ class CameraViewModel @Inject constructor(
         sessionBackupExporter: ((File, List<String>, Uri, ContentResolver?) -> SessionBackupExporter.BackupResult)? = null,
         compassProvider: CompassProvider? = null,
         displayRotationProvider: (() -> Int)? = null,
-        sessionFavoriteUpdater: ((File, String, Boolean) -> Boolean)? = null
+        sessionFavoriteUpdater: ((File, String, Boolean) -> Boolean)? = null,
+        elapsedRealtimeNanos: (() -> Long)? = null
     ) : this(context, settingsRepository) {
+        if (elapsedRealtimeNanos != null) {
+            this.elapsedRealtimeNanosProvider = elapsedRealtimeNanos
+        }
         this.ioDispatcher = ioDispatcher
         this.referenceImageMetadataReader = referenceImageMetadataReader
         this.sessionScanner = sessionScanner
@@ -770,7 +806,13 @@ class CameraViewModel @Inject constructor(
                     current.copy(isCaptureInProgress = true)
                 )
             ) {
-                val token = CaptureToken(nextCaptureTokenId.incrementAndGet())
+                // The GPS snapshot is frozen here, at the actual capture trigger, and only for
+                // an accepted capture (GPS_RECREATION_SYSTEM_V1.md §6).
+                val token = CaptureToken(
+                    id = nextCaptureTokenId.incrementAndGet(),
+                    gpsSnapshot = freezeGpsSnapshotForCapture()
+                )
+                activeCaptureToken = token
                 activeCaptureTokenId.set(token.id)
                 startCaptureWatchdog(token)
                 if (BuildConfig.DEBUG) { Log.d(LOG_TAG, "Capture started") }
@@ -802,6 +844,7 @@ class CameraViewModel @Inject constructor(
         captureWatchdogJob?.cancel()
         captureWatchdogJob = null
         activeCaptureTokenId.set(NO_CAPTURE_TOKEN_ID)
+        activeCaptureToken = null
         lastCaptureResult = null
         finishCapture()
     }
@@ -824,11 +867,9 @@ class CameraViewModel @Inject constructor(
         }
         cancelCaptureWatchdog(token)
         val currentState = _uiState.value
-        // Freeze GPS at the instant the shutter fires, before any IO work begins.
-        // null when recreation guidance is OFF or no location fix is available.
-        val gpsSnapshot: GpsSnapshot? = if (recreationGuidanceEnabled) {
-            currentLocation?.let { GpsSnapshot.from(it) }
-        } else null
+        // GPS was frozen into the token at the capture trigger (tryStartCapture); null when no
+        // fresh fix was available then. Dropped if recreation guidance was switched OFF since.
+        val gpsSnapshot: GpsSnapshot? = if (recreationGuidanceEnabled) token.gpsSnapshot else null
         // Freeze privacy setting at capture time so a Settings change mid-save cannot
         // produce a session that is half byte-copy and half stripped.
         val stripMetadataForSession = stripOriginalsMetadata
@@ -912,7 +953,8 @@ class CameraViewModel @Inject constructor(
             bitmap.recycle()
             return
         }
-        onPhotoCaptured(CaptureToken(tokenId), bitmap, rotationDegrees)
+        val token = activeCaptureToken?.takeIf { it.id == tokenId } ?: CaptureToken(tokenId)
+        onPhotoCaptured(token, bitmap, rotationDegrees)
     }
 
     internal fun onCaptureSaved(savedUri: Uri, sessionRef: SavedSessionRef? = null, hadSnapshotButNoSession: Boolean = false) {
@@ -967,6 +1009,7 @@ class CameraViewModel @Inject constructor(
 
     private fun failCapture(token: CaptureToken, cancelWatchdog: Boolean) {
         if (!activeCaptureTokenId.compareAndSet(token.id, NO_CAPTURE_TOKEN_ID)) return
+        activeCaptureToken = null
         if (cancelWatchdog) {
             captureWatchdogJob?.cancel()
             captureWatchdogJob = null
@@ -1131,32 +1174,140 @@ class CameraViewModel @Inject constructor(
 
     private fun startGps() {
         isGpsActive = true
+        gpsActivationGeneration++
         hysteresisPendingColor = null
         hysteresisPendingCount = 0
         _uiState.update { it.copy(gpsGuidanceState = GpsGuidanceState.Neutral) }
-        val lastKnown = try { locationProvider.getLastKnown() } catch (_: Exception) { null }
-        if (BuildConfig.DEBUG) {
-            if (lastKnown != null) {
-                val ageMs = System.currentTimeMillis() - lastKnown.time
-                Log.d("SameView.GPS", "LastKnown: lat=${lastKnown.latitude} lon=${lastKnown.longitude} acc=${lastKnown.accuracy} provider=${lastKnown.provider} ageMs=$ageMs")
-            } else {
-                Log.d("SameView.GPS", "LastKnown: null")
-            }
-        }
+        // Only a fresh cached fix may serve as the initial value (GPS_RECREATION_SYSTEM_V1.md §9).
+        val lastKnown = freshCachedLocation(preferredProvider = null, nowNanos = elapsedRealtimeNanosProvider())
         if (lastKnown != null) {
             currentLocation = lastKnown
             recomputeGuidanceState(lastKnown)
         }
         locationProvider.startUpdates(locationListener)
+        scheduleLocationFreshnessCheck()
     }
 
     private fun stopGps() {
         isGpsActive = false
+        gpsActivationGeneration++
+        locationFreshnessJob?.cancel()
+        locationFreshnessJob = null
         locationProvider.stopUpdates(locationListener)
         currentLocation = null
         hysteresisPendingColor = null
         hysteresisPendingCount = 0
         _uiState.update { it.copy(gpsGuidanceState = GpsGuidanceState.Hidden) }
+    }
+
+    // Live re-evaluation of the four GPS activation conditions (permission is checked live),
+    // required before any additional cache access.
+    private fun gpsActivationConditionsMet(): Boolean =
+        recreationGuidanceEnabled && cameraScreenActive && referenceHasGps() && locationPermissionChecker()
+
+    /**
+     * Returns a fresh cached fix, or null. Each provider's candidate is validated individually, so
+     * an invalid or stale candidate never hides a valid one from the other provider.
+     * With a [preferredProvider] (gps/network) that provider's fresh fix wins, otherwise the other
+     * provider's; without one the newer fresh fix wins. Reads caches only; never requests fixes.
+     */
+    private fun freshCachedLocation(preferredProvider: String?, nowNanos: Long): Location? {
+        fun freshFrom(provider: String): Location? {
+            val candidate = try { locationProvider.getLastKnown(provider) } catch (_: Exception) { null }
+                ?: return null
+            val fresh = LocationFreshness.isFresh(candidate, nowNanos)
+            if (BuildConfig.DEBUG) {
+                val ageMs = (nowNanos - candidate.elapsedRealtimeNanos) / 1_000_000L
+                Log.d("SameView.GPS", "Cache candidate: provider=$provider acc=${candidate.accuracy} ageMs=$ageMs fresh=$fresh")
+            }
+            return candidate.takeIf { fresh }
+        }
+        val other = when (preferredProvider) {
+            LocationManager.GPS_PROVIDER -> LocationManager.NETWORK_PROVIDER
+            LocationManager.NETWORK_PROVIDER -> LocationManager.GPS_PROVIDER
+            else -> null
+        }
+        if (preferredProvider != null && other != null) {
+            return freshFrom(preferredProvider) ?: freshFrom(other)
+        }
+        val gps = freshFrom(LocationManager.GPS_PROVIDER)
+        val net = freshFrom(LocationManager.NETWORK_PROVIDER)
+        return when {
+            gps != null && net != null ->
+                if (gps.elapsedRealtimeNanos >= net.elapsedRealtimeNanos) gps else net
+            else -> gps ?: net
+        }
+    }
+
+    /**
+     * (Re)schedules the single freshness job. With a fresh current fix it wakes just after that
+     * fix expires (>= 1 ms); without one it polls the caches at the existing update interval
+     * ([LocationProvider.MIN_INTERVAL_MS]) so guidance recovers even when the minimum update
+     * distance suppresses callbacks. Never more than one job; never a zero delay.
+     */
+    private fun scheduleLocationFreshnessCheck() {
+        locationFreshnessJob?.cancel()
+        locationFreshnessJob = null
+        if (!isGpsActive) return
+        val generation = gpsActivationGeneration
+        val current = currentLocation
+        val now = elapsedRealtimeNanosProvider()
+        val delayMs = if (current != null && LocationFreshness.isFresh(current, now)) {
+            LocationFreshness.expiryDelayMillis(current.elapsedRealtimeNanos, now)
+        } else {
+            LocationProvider.MIN_INTERVAL_MS
+        }
+        locationFreshnessJob = viewModelScope.launch {
+            delay(delayMs)
+            onLocationFreshnessCheck(generation)
+        }
+    }
+
+    private fun onLocationFreshnessCheck(generation: Long) {
+        if (!isGpsActive || generation != gpsActivationGeneration) return
+        if (!gpsActivationConditionsMet()) {
+            // A condition changed without a lifecycle callback (e.g. permission revoked):
+            // deactivate instead of touching the location caches.
+            updateGpsActivation()
+            updateSensorActivation()
+            return
+        }
+        val now = elapsedRealtimeNanosProvider()
+        val current = currentLocation
+        if (current == null || !LocationFreshness.isFresh(current, now)) {
+            val refreshed = freshCachedLocation(current?.provider, now)
+            if (refreshed != null) {
+                if (BuildConfig.DEBUG) { Log.d("SameView.GPS", "Freshness: refreshed from cache provider=${refreshed.provider}") }
+                currentLocation = refreshed
+                recomputeGuidanceState(refreshed)
+            } else if (current != null) {
+                if (BuildConfig.DEBUG) { Log.d("SameView.GPS", "Freshness: fix expired, no fresh cached fix -> Neutral") }
+                currentLocation = null
+                currentGeoBearing = null
+                hysteresisPendingColor = null
+                hysteresisPendingCount = 0
+                _uiState.update { it.copy(gpsGuidanceState = GpsGuidanceState.Neutral) }
+            }
+        }
+        scheduleLocationFreshnessCheck()
+    }
+
+    /**
+     * Freezes the GPS fix for an accepted capture at the actual trigger. Uses the current fix when
+     * fresh, otherwise a fresh cached fix (same provider preferred) while all activation conditions
+     * still hold. Returns null without a fresh fix: no geotag. No accuracy restriction applies, and
+     * [GpsSnapshot.fixTimestampMs] keeps the fix's original [Location.getTime].
+     */
+    private fun freezeGpsSnapshotForCapture(): GpsSnapshot? {
+        if (!recreationGuidanceEnabled || !isGpsActive) return null
+        val now = elapsedRealtimeNanosProvider()
+        val current = currentLocation
+        val location = when {
+            current != null && LocationFreshness.isFresh(current, now) -> current
+            gpsActivationConditionsMet() -> freshCachedLocation(current?.provider, now)
+            else -> null
+        }
+        return location?.let { GpsSnapshot.from(it) }
     }
 
     private fun updateSensorActivation() {
@@ -1278,6 +1429,7 @@ class CameraViewModel @Inject constructor(
 
     private fun finishCapture(token: CaptureToken) {
         if (activeCaptureTokenId.compareAndSet(token.id, NO_CAPTURE_TOKEN_ID)) {
+            activeCaptureToken = null
             finishCapture()
         }
     }
