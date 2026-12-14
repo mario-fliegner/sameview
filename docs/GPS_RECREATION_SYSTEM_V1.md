@@ -452,6 +452,8 @@ GPS updates stop when any of the following occurs:
 - Recreation Guidance setting is switched OFF
 - Location permission is revoked
 
+Additional safety net (Issue #13): when `CameraViewModel` is cleared while GPS is still active, `onCleared()` performs the same deactivation as above (listener removal, freshness job cancellation, activation generation invalidation). This path is defensive and independent of the CameraScreen lifecycle; under the current navigation the screen lifecycle already stops GPS before the ViewModel can be cleared.
+
 ## Update Parameters
 
 - Minimum time interval between updates: 8000–10000ms

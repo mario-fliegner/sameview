@@ -508,6 +508,11 @@ class CameraViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        // Defensive safety net independent of the CameraScreen lifecycle (Issue #13): location
+        // updates are released even if the ViewModel is cleared while GPS is still active.
+        if (isGpsActive) {
+            stopGps()
+        }
         if (isSensorActive) {
             compassProvider.stopUpdates()
         }
