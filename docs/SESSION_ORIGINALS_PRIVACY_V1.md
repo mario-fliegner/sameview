@@ -60,6 +60,8 @@ It does NOT apply to:
 - `metadata.json`
 - The MediaStore photo in `Pictures/SameView` — **this is never modified by this setting**
 
+The setting therefore does not remove location data from every session file: capture-time GPS in the MediaStore photo and `capture.jpg`, reference GPS in `reference-original.jpg`, and `captureLocation` / `referenceLocation` in `metadata.json` remain when present. Per-file location rules: `GPS_RECREATION_SYSTEM_V1.md` §5.
+
 ### 3.4 No Retroactive Processing
 
 The setting applies only to new sessions created after the setting is turned ON. Existing sessions are never retroactively modified.
@@ -346,7 +348,7 @@ When privacy mode is ON, the backed-up `capture-original.jpg` and `reference-sou
 
 - `capture.jpg` — compare file; untouched
 - `reference.jpg` — rendered compare reference; untouched
-- `reference-original.jpg` — EXIF-oriented rendering intermediate; untouched (already a re-encoded JPEG without full source EXIF)
+- `reference-original.jpg` — EXIF-oriented rendering intermediate; untouched (already a re-encoded JPEG without the source EXIF). It can nevertheless contain GPS: when Recreation Guidance was ON at capture and the reference had extracted GPS coordinates, those coordinates are re-written into it (`GPS_RECREATION_SYSTEM_V1.md` §5). This setting does not remove them.
 - `metadata.json` — session metadata, including `captureLocation` and `referenceLocation` GPS fields; these are stored from in-memory GPS data at session creation, not from file EXIF, and are not removed by this setting
 - `capture.timestampMs` — stored in metadata.json; not removed
 - `reference.date` / `reference.dateSource` — populated from EXIF at session creation and stored in metadata.json; not removed

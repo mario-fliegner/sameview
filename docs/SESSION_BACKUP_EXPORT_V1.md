@@ -50,7 +50,7 @@ Backup is always triggered by an explicit user action. The app writes no data to
 
 ### Full Fidelity
 
-A backup contains the complete session: all four files, all metadata, including GPS data. No fields are stripped, no files are omitted, no images are re-encoded or resized, no metadata is modified. A backup is a reliable, bit-accurate copy of the original session data.
+A backup contains the complete session: every file declared in the session's `files` block plus `metadata.json` (see §4.2), all metadata, including GPS data where present. No fields are stripped, no files are omitted, no images are re-encoded or resized, no metadata is modified. A backup is a reliable, bit-accurate copy of the original session data.
 
 ### Future-Import-Compatible by Design
 
@@ -71,6 +71,8 @@ The backup is a standard ZIP file using `java.util.zip.ZipOutputStream` with MIM
 ### 4.2 Session Directory Structure Inside the ZIP
 
 Each session in the ZIP is represented as a subdirectory named after the session ID. The file set depends on the session schema version.
+
+**Inclusion rule (authoritative):** for each session the exporter (`SessionBackupExporter.collectSessionFiles()`) includes every filename declared as a value in the `files` block of `metadata.json`, followed by `metadata.json` itself, deduplicated in declaration order. Optional files such as `branding-handle.png` are included exactly when they are declared there. The trees below and any file counts in this document are schema-specific examples, not a fixed file count.
 
 **Schema version 6 session (with branding):**
 
@@ -158,7 +160,8 @@ Session order within the ZIP is unspecified. A future importer must not rely on 
 - `capture-original.jpg`: byte-for-byte copy.
 - `reference.jpg`: byte-for-byte copy.
 - `reference-original.jpg`: byte-for-byte copy.
-- `reference-source-original.[ext]`: byte-for-byte copy. The extension matches the original source format.
+- `reference-source-original.[ext]`: byte-for-byte copy. The extension matches the stored file (the original source format, or the converted format when originals metadata removal re-encoded it).
+- `branding-handle.png` (optional): byte-for-byte copy.
 - `metadata.json`: written as-is from disk.
 
 No transformation of any kind is applied during export.
@@ -188,6 +191,8 @@ The complete `metadata.json` is written into the ZIP without modification. No fi
 
 **v5 sessions (additional):** `files.captureOriginal`, `files.referenceSourceOriginal`, `reference.sourceUri` (replaces `reference.sourceDisplayName`), `reference.sourceMimeType`.
 
+**v6 sessions (additional, current schema):** optional `files.brandingHandle` and branding block (`SESSION_BRANDING_V1.md` §9).
+
 All fields are written as-is from disk. No field stripping, no GPS removal, no URI redaction.
 
 ### 5.2 Device-Local Fields
@@ -206,9 +211,15 @@ Two fields in `metadata.json` contain URIs specific to the device on which the s
 
 ### 5.3 GPS Data
 
-`captureLocation` and `referenceLocation` are optional fields present only when Recreation Guidance was active and GPS data was available at session creation time. These fields are exported as-is; no GPS stripping is performed.
+`captureLocation` and `referenceLocation` are optional fields present only when Recreation Guidance was active and the respective GPS data was available at session creation time (`captureLocation`: the capture was geotagged — all GPS activation conditions held and a fresh fix was available at the accepted capture trigger; `referenceLocation`: the reference had extracted GPS coordinates; see `GPS_RECREATION_SYSTEM_V1.md` §5–§6). These fields are exported as-is; no GPS stripping is performed.
 
-GPS coordinates are also embedded as EXIF tags in `capture.jpg` (when Recreation Guidance was active) and in `reference-original.jpg` (when the original reference image had GPS EXIF). These files are copied without modification, preserving all EXIF tags.
+GPS coordinates may also be embedded as EXIF tags in the session image files, which are copied without modification, preserving all EXIF tags (per-file rules: `GPS_RECREATION_SYSTEM_V1.md` §5):
+
+- `capture.jpg` — device GPS when the capture was geotagged (Recreation Guidance ON, GPS active with a GPS-tagged reference, fresh fix at the capture trigger).
+- `capture-original.jpg` — the same device GPS, unless originals metadata removal was ON when the session was created.
+- `reference-original.jpg` — the reference coordinates, re-written when Recreation Guidance was ON and the reference had extracted GPS coordinates.
+- `reference-source-original.[ext]` — any GPS contained in the source file, independent of Recreation Guidance, unless originals metadata removal was ON and removal was possible for the format (`not_possible` fallback: stored as-is).
+- `reference.jpg` and `branding-handle.png` contain no GPS.
 
 No GPS-specific warning dialog is displayed before export. The backup is a trusted, complete copy of the session. GPS data is part of the session by definition.
 
@@ -564,13 +575,19 @@ The app makes no network calls during backup export. Backup export itself remain
 
 ### 12.2 GPS Data Included Without Warning
 
-GPS coordinates embedded in `metadata.json` and EXIF tags are included in the export as part of the full-fidelity backup. No GPS-specific warning is displayed. This is consistent with the app's existing behavior of storing GPS data in session files silently when Recreation Guidance is active.
+GPS coordinates embedded in `metadata.json` and EXIF tags are included in the export as part of the full-fidelity backup. No GPS-specific warning is displayed. This is consistent with the app's existing behavior of storing GPS data in session files without a separate prompt when the conditions in `GPS_RECREATION_SYSTEM_V1.md` §5–§6 are met (disclosed beforehand in the location permission explanation and the Settings description).
 
 Users who export sessions to shared or cloud-accessible destinations are responsible for the privacy implications of the exported data. The app does not make this choice on behalf of the user.
 
 ### 12.3 Play Store Data Safety
 
-The backup export is a user-initiated operation that writes data to user-chosen local device storage. Under Google's Data Safety definitions, this is classified as data not shared with third parties. The existing GPS/Location (precise location, optional, not shared, not used for tracking) and Camera declarations in the Data Safety form cover this feature. No additional Data Safety form entry is required solely for the backup export feature.
+The backup export is a user-initiated operation that writes data to user-chosen local device storage. The app makes no network calls during backup (§12.1). This behavior is unchanged.
+
+**Original assessment (when this specification was written; historical, not re-verified):** "Under Google's Data Safety definitions, this is classified as data not shared with third parties. The existing GPS/Location (precise location, optional, not shared, not used for tracking) and Camera declarations in the Data Safety form cover this feature. No additional Data Safety form entry is required solely for the backup export feature."
+
+**Location-specific reassessment (Issue #10, 2026-12-04; `sameview-release/04_PlayConsole/DataSafety.txt`, "LOCATION REASSESSMENT"):** location is accessed and stored on the device only and is not declared as collected; a backup containing location data leaves the device only through the user's own choice of destination, which is not a transmission by SameView. The location-related part of the original assessment above is superseded by this reassessment. The reassessment covers location only; it explicitly is not a review of the complete Data Safety declaration.
+
+**Outstanding:** the Camera/photos-related statements of the original assessment and the complete Data Safety declaration for the upcoming release have not been re-verified as part of the location reassessment. This specification makes no statement about the current Play Console answers for those categories.
 
 ---
 
@@ -602,6 +619,8 @@ Documented in Section 7.3. Not in scope for this specification.
 | 14 | ViewModel emits error snackbar event on export failure |
 | 15 | Select All sets selectedSessionIds to the complete session list |
 | 16 | Deselect All clears selectedSessionIds |
+
+*Note (2026-12-14): the file counts in test 3 are schema-specific examples. The authoritative rule is "every file declared in `files.*` plus `metadata.json`" (§4.2); a v6 session contains 6 files, or 7 with `branding-handle.png`.*
 
 ### 14.2 Required Instrumentation Tests
 

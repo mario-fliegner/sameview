@@ -172,7 +172,7 @@ Allowed:
 - CAMERA
 - ACCESS_FINE_LOCATION (GPS Recreation System; foreground-only; lazy request triggered by Settings toggle)
 - ACCESS_COARSE_LOCATION (Android 12+ platform companion to ACCESS_FINE_LOCATION; required so the system permission dialog correctly offers the "Precise" vs "Approximate" location choice; declared in manifest and included in the runtime request alongside ACCESS_FINE_LOCATION; SameView does not treat approximate location as sufficient — Recreation Guidance remains OFF unless ACCESS_FINE_LOCATION is granted)
-- ACCESS_MEDIA_LOCATION (companion permission enabling Photo Picker to return unredacted GPS EXIF; not a dangerous permission)
+- ACCESS_MEDIA_LOCATION (companion permission enabling Photo Picker to return unredacted GPS EXIF of the selected reference image; added in API 29; protection level dangerous, i.e. a runtime permission; requested in the same runtime request as the location permissions; grants no access to the device location; Settings treats Recreation Guidance as permitted only when both ACCESS_FINE_LOCATION and ACCESS_MEDIA_LOCATION are granted — details in `GPS_RECREATION_SYSTEM_V1.md` §4)
 
 Required selection mechanism:
 - Android Photo Picker is the standard reference image import path
@@ -609,7 +609,7 @@ A user-initiated session backup feature is implemented. Full specification: `SES
 
 - Export is triggered from CompareScreen overflow menu (single session) or Compare Library multi-select action bar (one or more sessions)
 - Output is a ZIP file written to user-chosen location via SAF `ACTION_CREATE_DOCUMENT`
-- ZIP contains all four session files unchanged (`capture.jpg`, `reference.jpg`, `reference-original.jpg`, `metadata.json`)
+- ZIP contains, per session, every file declared in the `files` block of `metadata.json` plus `metadata.json` itself, unchanged and without duplicates (current sessions: `capture.jpg`, `capture-original.jpg`, `reference.jpg`, `reference-original.jpg`, `reference-source-original.<ext>`, optional `branding-handle.png`; v2–v4 sessions: `capture.jpg`, `reference.jpg`, `reference-original.jpg`); location data present in these files is included (see `SESSION_BACKUP_EXPORT_V1.md` §5.3)
 - No confirmation dialog before the SAF picker; SAF picker is the implicit confirmation step
 - No GPS stripping; backup is always a complete, full-fidelity copy
 - Streaming directly to SAF OutputStream; no intermediate temp file

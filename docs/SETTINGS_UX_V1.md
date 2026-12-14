@@ -116,7 +116,7 @@ Current implemented settings:
 - Reset Overlay After Capture
 - Auto-Open Compare After Capture
 - Recreation Guidance (GPS; Category 4)
-- Live direction arrow (GPS sub-toggle; Category 4; planned — depends on Recreation Guidance; defined in `GPS_RECREATION_SYSTEM_V1.md`)
+- Live direction arrow (GPS sub-toggle; Category 4; implemented — depends on Recreation Guidance; defined in `GPS_RECREATION_SYSTEM_V1.md`)
 - Strip metadata from stored originals (Category 5 — Privacy; DataStore key: `strip_originals_metadata`; default OFF; full specification: `SESSION_ORIGINALS_PRIVACY_V1.md §9`)
 - Your logo (Category 6 — Logo; file-based; see §11)
 
@@ -354,7 +354,7 @@ GPS Recreation Guidance is implemented. Category 4 contains two settings:
 
 1. **Recreation guidance** (main toggle, implemented) — controls all GPS functionality and acts as the parent for the sub-toggle below.
 
-2. **Live direction arrow** (sub-toggle, planned) — enabled only when Recreation guidance is ON. Shows a device-relative bearing arrow in the guidance chip. Default OFF. Sub-toggle value is preserved when Recreation guidance is toggled.
+2. **Live direction arrow** (sub-toggle, implemented) — enabled only when Recreation guidance is ON. Shows a device-relative bearing arrow in the guidance chip. Default OFF. Sub-toggle value is preserved when Recreation guidance is toggled.
 
 Full specification for both settings — including permission strategy, data model, lifecycle rules, UI design, bearing model, sensor dependencies, and product boundaries — is defined in `GPS_RECREATION_SYSTEM_V1.md`.
 

@@ -108,7 +108,7 @@ The JPEG compare image written from the in-memory bitmap at capture time.
 
 - Quality: 90
 - Re-encoded from the in-memory bitmap (not a copy of the MediaStore file)
-- May include GPS EXIF when Recreation Guidance is active
+- May include device GPS EXIF when the capture was geotagged: Recreation Guidance ON alone is not sufficient — all GPS activation conditions must hold (including a reference image with extracted GPS coordinates) and a fresh fix must be available at the accepted capture trigger. GPS EXIF writing is fail-soft and not guaranteed to succeed (see `GPS_RECREATION_SYSTEM_V1.md` §5–§6)
 - Used exclusively for compare rendering in `CompareScreen`
 
 ### 5.2 capture-original.jpg — New
@@ -121,7 +121,7 @@ A **byte-for-byte copy** of the file that was committed to MediaStore as `Pictur
 - Not re-sampled
 - Written by copying the raw bytes from the MediaStore URI via `ContentResolver.openInputStream(captureMediaStoreUri)`
 - Quality is inherited from `MediaStoreWriter` (currently quality 95)
-- Includes all EXIF tags written by `MediaStoreWriter`, including GPS EXIF when present
+- Includes all EXIF tags of the committed MediaStore file, including the device GPS EXIF that `MediaStoreWriter` wrote (fail-soft) when the capture was geotagged; with metadata removal OFF this GPS is preserved unchanged
 - This file is the authoritative high-quality capture source for future export and print workflows
 
 **Privacy mode exception:** When the `strip_originals_metadata` setting is ON, `capture-original.jpg` is written at full resolution and JPEG quality 95 but without EXIF, GPS, camera, or device metadata. See `SESSION_ORIGINALS_PRIVACY_V1.md` for the complete specification.
@@ -134,7 +134,7 @@ The deterministically rendered compare reference image. See `COMPARE_SESSION_REN
 
 ### 5.4 reference-original.jpg — Unchanged
 
-The EXIF-oriented reference image, re-encoded as JPEG at quality 90. See `COMPARE_SESSION_RENDERING_V1.md` for the authoritative definition.
+The EXIF-oriented reference image, re-encoded as JPEG at quality 90. See `COMPARE_SESSION_RENDERING_V1.md` for the authoritative definition. As a re-encoded image it does not carry the source EXIF over; when Recreation Guidance was ON at capture and the reference had extracted GPS coordinates, those coordinates are explicitly re-written into it (fail-soft; see `GPS_RECREATION_SYSTEM_V1.md` §5–§6). The originals metadata removal setting does not apply to this file.
 
 ### 5.5 reference-source-original.\<ext\> — New
 
@@ -147,12 +147,12 @@ A **byte-for-byte copy** of the original reference source file as it was read fr
 - Not decoded at all
 - Written by copying the raw bytes from the reference image URI via `ContentResolver.openInputStream`
 - The file extension reflects the actual source format (see §6)
-- Includes all original EXIF tags, including GPS if present in the source
+- Includes all original EXIF tags, including GPS if present in the source — independent of Recreation Guidance (source metadata preservation)
 - This file is the authoritative original-quality reference source for future re-render and export workflows
 
 **The reference source URI (`reference.sourceUri`) remains in metadata.json for diagnostic provenance. It must never be used for file resolution by any future import or restore feature — `reference-source-original.<ext>` is the authoritative source.**
 
-**Privacy mode exception:** When the `strip_originals_metadata` setting is ON, `reference-source-original.<ext>` is written at full resolution without EXIF, GPS, camera, or device metadata. The file extension may change (e.g., `.heic` → `.jpg`) when format conversion is required to remove metadata reliably. See `SESSION_ORIGINALS_PRIVACY_V1.md` for the complete specification and format matrix.
+**Privacy mode exception:** When the `strip_originals_metadata` setting is ON, `reference-source-original.<ext>` is written at full resolution without EXIF, GPS, camera, or device metadata where removal is possible for the format. The file extension may change (e.g., `.heic` → `.jpg`) when format conversion is required to remove metadata reliably. Formats that cannot be decoded are stored as-is with `preservation: "not_possible"`, so their source metadata, including any GPS, remains. See `SESSION_ORIGINALS_PRIVACY_V1.md` for the complete specification and format matrix.
 
 ### 5.6 metadata.json — Updated (v5)
 
@@ -321,8 +321,9 @@ This is inherent to the feature goal of storing full-quality originals. No mitig
 
 ### 11.4 EXIF and GPS in Original Files
 
-- `capture-original.jpg` contains all EXIF tags written by `MediaStoreWriter`, including GPS coordinates when Recreation Guidance was active. This mirrors what is already in the MediaStore photo.
-- `reference-source-original.<ext>` contains all original EXIF tags from the source file, including GPS if present. GPS preservation was already implemented for `reference-original.jpg`; the source original goes further by preserving all original bytes without any re-encoding.
+- `capture-original.jpg` mirrors the MediaStore photo byte-for-byte, including its device GPS EXIF when the capture was geotagged (all GPS activation conditions held and a fresh fix was available at the accepted capture trigger; writing is fail-soft). Recreation Guidance ON alone does not guarantee geotagging. See `GPS_RECREATION_SYSTEM_V1.md` §5–§6.
+- `reference-source-original.<ext>` contains all original EXIF tags from the source file, including GPS if present, independent of Recreation Guidance. When the v5 originals were introduced, reference GPS was already handled for `reference-original.jpg`; that file is a re-encode into which SameView explicitly re-writes the extracted reference coordinates (only when Recreation Guidance was ON), whereas the source original preserves all original bytes without any re-encoding.
+- With the originals metadata removal setting ON, both original files are written without metadata where possible; the `not_possible` fallback stores undecodable reference formats as-is. The setting does not affect `capture.jpg`, `reference-original.jpg`, the MediaStore photo or `metadata.json`. See `SESSION_ORIGINALS_PRIVACY_V1.md`.
 
 ### 11.5 Session Backup ZIP
 

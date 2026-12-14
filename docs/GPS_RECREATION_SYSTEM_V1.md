@@ -68,19 +68,25 @@ At capture time, the GPS fix is frozen and written to EXIF and `metadata.json`. 
 
 ## What GPS does in SameView
 
-- Reads GPS coordinates from the EXIF of the reference image (passive, no permission required)
-- Reads the current device location when CameraScreen is active and Recreation Guidance is enabled
+- Reads GPS coordinates from the EXIF of the reference image (passive file metadata read; no device location access and no location permission involved — see §4 "Device Location vs. Image Location Metadata")
+- Receives continuous foreground device location updates while all four GPS activation conditions hold (§9)
 - Shows a minimalist distance and bearing indicator on CameraScreen when reference GPS data is available
-- Freezes the GPS fix at capture time into an immutable `GpsSnapshot`
-- Writes GPS coordinates to EXIF of the MediaStore capture image and `capture.jpg`
+- Freezes a fresh GPS fix at the capture trigger into an immutable `GpsSnapshot` (§6)
+- Writes GPS coordinates to the EXIF of the MediaStore gallery image and `capture.jpg` (and therefore to the byte copy `capture-original.jpg` unless metadata removal is enabled; §5)
 - Writes structured GPS fields to `metadata.json`
+
+## Continuous Foreground Location Updates
+
+Continuous foreground location updates are used for recreation guidance and capture-time geotagging. No location history or movement profiles are recorded. No background location access or automatic transmission of location data.
+
+The latest fix is held in memory only and discarded when updates stop. A device location is persisted only as the capture-time `GpsSnapshot` of an accepted capture (§6). Location data leaves the device only inside files the user exports or shares themselves (gallery photo, session backup); explicitly approved online features never transmit it (§11).
 
 ## What GPS explicitly does NOT do
 
 - No map display of any kind
 - No route calculation or step-by-step navigation guidance
 - No address, place-name, or neighborhood display
-- No real-time location tracking or location history
+- No location history, no movement profiles, no recording of the continuous foreground updates
 - No automatic overlay alignment or geometry correction
 - No AR overlay based on GPS coordinates or orientation
 - No geofencing or location-triggered behavior
@@ -94,20 +100,37 @@ At capture time, the GPS fix is frozen and written to EXIF and `metadata.json`. 
 
 # 4. Permission Architecture
 
-## Required Permission
+## Required Permissions
 
-`ACCESS_FINE_LOCATION`
+Declared in the manifest and requested together in one runtime request (`SettingsScreen` `permissionLauncher.launch()`): `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `ACCESS_MEDIA_LOCATION`.
 
 **Why FINE and not COARSE:**
-`ACCESS_COARSE_LOCATION` provides approximately 100–500m accuracy via network/WiFi triangulation. This is not useful for recreation guidance where meaningful proximity is within 5–20m. `ACCESS_FINE_LOCATION` delivers 3–15m GPS accuracy in good outdoor conditions, which is appropriate for this use case.
+Android documents approximate location (`ACCESS_COARSE_LOCATION` without `ACCESS_FINE_LOCATION`) as an estimate "accurate to within about 3 square kilometers (about 1.2 square miles)". This describes the area of the coarse estimate, not a radius or a guaranteed maximum positioning error; it is in any case far too coarse for recreation guidance, where meaningful proximity is within 5–20 m and every coarse fix would exceed the 100 m neutral threshold (§7). For precise location, Android states the estimate "is usually within about 50 meters (160 feet) and is sometimes as accurate as within a few meters (10 feet) or better". `ACCESS_FINE_LOCATION` therefore does not guarantee any particular fix accuracy; the actual accuracy depends on provider, environment, and hardware (§8 "Real-World Accuracy Expectations"). Source: <https://developer.android.com/develop/sensors-and-location/location/permissions> (checked 2026-12-14).
 
-**Android 12+ platform requirement — COARSE companion declaration:**
-Since Android 12 (API 31), the system requires that `ACCESS_COARSE_LOCATION` is declared in the manifest and included in the runtime permission request alongside `ACCESS_FINE_LOCATION`. This enables the system dialog to offer the "Precise location" vs "Approximate location" user choice. Without this companion declaration, the system dialog on Android 12+ is degraded and the user cannot make a meaningful precision choice.
+**Android 12+ platform requirement — COARSE companion request:**
+Android documents that on Android 12 (API 31) or higher users can choose to grant only approximate location even when an app requests `ACCESS_FINE_LOCATION`, and that apps should not request `ACCESS_FINE_LOCATION` by itself but together with `ACCESS_COARSE_LOCATION` in a single runtime request (requesting FINE alone may be ignored on some Android 12 releases). The system dialog then offers "Precise" and "Approximate". Source: <https://developer.android.com/develop/sensors-and-location/location/permissions/runtime> (checked 2026-12-14).
 
-`ACCESS_COARSE_LOCATION` is therefore declared in the manifest and included in the `permissionLauncher.launch()` call for this reason only. SameView does not use approximate location for any purpose: the `LocationPermissionChecker` requires `ACCESS_FINE_LOCATION` to be granted. If the user selects "Approximate location only", `ACCESS_FINE_LOCATION` is denied, the permission result is treated as not granted, and Recreation Guidance remains OFF.
+`ACCESS_COARSE_LOCATION` is therefore declared in the manifest and included in the runtime request for this reason only. SameView does not use approximate location for any purpose. If the user selects "Approximate", only `ACCESS_COARSE_LOCATION` is granted, `ACCESS_FINE_LOCATION` is not granted, the permission result is treated as not granted, and Recreation Guidance remains OFF.
+
+**`ACCESS_MEDIA_LOCATION`:**
+Added in API 29 (Android 10); protection level `dangerous` (runtime permission). Android describes it as allowing an application "to access any geographic locations persisted in the user's shared collection". It does not grant access to the device location. SameView needs it so that the Photo Picker / MediaStore can return the reference image with its GPS EXIF unredacted (`MediaStore.setRequireOriginal()` for `media` authority URIs). Source: <https://developer.android.com/reference/android/Manifest.permission#ACCESS_MEDIA_LOCATION>.
+
+**Actual permission checks (unchanged behavior, documented 2026-12-14):**
+
+- Settings (`LocationPermissionChecker`, `SettingsModule`): granted only when **both** `ACCESS_FINE_LOCATION` and `ACCESS_MEDIA_LOCATION` are granted. The runtime result is treated as granted only when both are granted. The same check drives the "permission missing" hint for a stored ON value without a current grant (e.g. after a device restore).
+- CameraScreen (`CameraViewModel.locationPermissionChecker`): checks `ACCESS_FINE_LOCATION` only, live, for the GPS activation conditions (§9) and before every provider-cache access (§6). `LocationManager` requires only FINE; if `ACCESS_MEDIA_LOCATION` is missing, the Photo Picker returns the reference with GPS redacted, the reference has no extracted GPS, and GPS does not start (§9 condition 4).
+
+## Device Location vs. Image Location Metadata
+
+Two different kinds of location data are involved and must not be confused:
+
+- **Current device location** — obtained from `LocationManager` while the GPS activation conditions hold (§9). Requires `ACCESS_FINE_LOCATION`; used for guidance and capture-time geotagging only.
+- **Existing location metadata in a selected reference image** — GPS EXIF already present in the image file. Reading it is a passive file metadata read, independent of the Recreation Guidance setting and of `ACCESS_FINE_LOCATION`. It requires no device location access.
+
+**Photo Picker redaction and SAF fallback:** Android may redact location metadata from images returned by the Photo Picker / MediaStore unless `ACCESS_MEDIA_LOCATION` is granted and the original is requested. When Recreation Guidance is ON and the picked image has no readable GPS EXIF, a one-shot dialog offers re-selecting the original via SAF (`ACTION_OPEN_DOCUMENT`); the SAF result never re-triggers the dialog (Smart SAF Fallback, `CLAUDE_PROJECT_INSTRUCTION.md` PERMISSIONS, `IMPLEMENTATION_NOTES.md`).
 
 **Why LocationManager, not FusedLocationProviderClient:**
-At the time this decision was made, SameView had no INTERNET permission and no Google Play Services dependency. `LocationManager` with `GPS_PROVIDER` as primary and `NETWORK_PROVIDER` as fallback is fully sufficient for GPS Recreation and remains the correct choice regardless of SameView's separately approved Hosted Comparison network capability (see `CLAUDE_PROJECT_INSTRUCTION.md`, "Addendum (2026-08-19 – Hosted Comparison Network Capability)"): GPS Recreation itself requires no network access and no Play Services dependency, and must not begin using any future app-level INTERNET permission. This keeps GPS Recreation offline-first with no external service dependency and no Play Services requirement.
+At the time this decision was made, SameView had no INTERNET permission and no Google Play Services dependency. `LocationManager` with `GPS_PROVIDER` and `NETWORK_PROVIDER` (provider selection: §9 "Provider Selection") is fully sufficient for GPS Recreation and remains the correct choice regardless of SameView's separately approved Hosted Comparison network capability (see `CLAUDE_PROJECT_INSTRUCTION.md`, "Addendum (2026-08-19 – Hosted Comparison Network Capability)"): GPS Recreation itself requires no network access and no Play Services dependency, and must not begin using any future app-level INTERNET permission. This keeps GPS Recreation offline-first with no external service dependency and no Play Services requirement.
 
 ## Lazy Permission Strategy
 
@@ -123,7 +146,7 @@ Permission is requested when the user first enables "Recreation guidance" in Set
    *Your location data is processed locally. Photos and backups you share yourself may contain this data."*
    The dialog discloses both uses of precise location: live guidance and automatic geotagging of captures (see §5). It is shown only while location permission is not yet granted; the persistent Settings description (§10) carries the same disclosure for users who already granted permission (Issue #9, 2026-12-04).
 3. System permission dialog follows (on Android 12+: "Precise location" vs "Approximate location" choice is shown)
-4. On permanent denial or "Approximate location only" selection: feature is silently unavailable; a brief non-modal explanation in the Settings entry communicates that precise location access is required
+4. On permanent denial or "Approximate location only" selection: feature is silently unavailable; a brief non-modal explanation in the Settings entry communicates that precise location access is required. (Implementation note, 2026-12-14: the denied hint is shown only when `shouldShowRequestPermissionRationale(ACCESS_FINE_LOCATION)` returns false; whether it appears after a first approximate-only choice is to be verified on a device in Issue #14.)
 
 **Why lazy permission matters:**
 Requesting location on first launch triggers Play Store policy scrutiny, creates user mistrust ("why does a camera app need GPS already?"), and risks permanent denial before the user understands the feature.
@@ -131,6 +154,16 @@ Requesting location on first launch triggers Play Store policy scrutiny, creates
 ## Foreground-Only Requirement
 
 `BACKGROUND_LOCATION` permission must never be declared in the manifest or requested. GPS is active exclusively while CameraScreen is visible and in the foreground.
+
+## Google Play Minimum Scope Location (status 2026-12-14)
+
+Google Play's Minimum Scope Location policy (foreground location access and the location button) applies to SameView because it requests `ACCESS_FINE_LOCATION`: <https://support.google.com/googleplay/android-developer/answer/17033915>
+
+- **Compliance deadline:** January 27, 2027.
+- **Location permission declaration:** tracked in issue #8; not yet submitted. Declaration categories and Play Console answers are decided there, not in this document.
+- **Android location button:** evaluation tracked in issue #15, to be completed before SameView targets API level 37. Whether the location button is suitable for SameView's use case (continuous foreground updates while CameraScreen is visible, plus capture-time geotagging) is not decided here; it must be evaluated against the actual use case and the target SDK.
+
+This document describes the location behavior the declaration, the privacy policy and the Data Safety answers rely on; they must stay consistent with it.
 
 ## Graceful Degradation Without Permission
 
@@ -160,22 +193,31 @@ Standard EXIF GPS tags written to applicable files:
 
 ## GPS per Session File
 
-**MediaStore final image:**
-GPS written via `GpsExifWriter.writeGpsToUri()` using `ExifInterface` after the JPEG is saved. This is standard camera-app behavior and what users expect from any camera capturing photos to the device gallery.
+Four different origins of location data must be distinguished:
 
-**`capture.jpg` (internal session):**
-GPS EXIF written via `ExifInterface` during session save. Consistent with the MediaStore copy. Supports future re-alignment and export workflows.
+- **Explicitly written device GPS** — the capture-time `GpsSnapshot` (§6), written by SameView via `GpsExifWriter`.
+- **Explicitly written reference GPS** — coordinates extracted from the reference image EXIF and re-written by SameView via `GpsExifWriter`.
+- **Original source EXIF** — metadata contained in a byte copy of a file, unchanged.
+- **Structured session metadata** — JSON fields in `metadata.json`, written from in-memory data, not from file EXIF.
 
-**`reference.jpg` (rendered compare reference):**
-No GPS written. `reference.jpg` is a derived rendering product representing frozen overlay geometry. Writing GPS here would misrepresent the file's origin and confuse external tools that read EXIF.
+"Capture-time geotagging" below means: Recreation Guidance ON, all four GPS activation conditions (§9) held, and a fresh fix was frozen at the trigger of an accepted capture (§6). Otherwise `gpsSnapshot` is null.
 
-**`reference-original.jpg`:**
-Preserves any GPS EXIF already present in the original reference image during the EXIF-oriented re-encode. No new GPS is injected. If the original had GPS EXIF, it is preserved. If it did not, none is added.
+| File | Kind | Location data |
+| --- | --- | --- |
+| MediaStore gallery image (`Pictures/SameView`) | New JPEG from the CameraX bitmap | Device GPS EXIF written via `GpsExifWriter.writeGpsToUri()` after the JPEG is saved, only with capture-time geotagging. Fail-soft. Standard camera-app behavior. Not affected by the originals metadata removal setting. |
+| `capture.jpg` | Re-encoded compare file | Device GPS EXIF written via `GpsExifWriter.writeGpsToFile()`, only with capture-time geotagging. Fail-soft. Not affected by the originals metadata removal setting. |
+| `capture-original.jpg` | Byte copy of the committed gallery image | Setting OFF (default): contains whatever the gallery image contains, i.e. the device GPS EXIF when the capture was geotagged. Setting ON: written without EXIF/GPS/XMP (`SESSION_ORIGINALS_PRIVACY_V1.md`). |
+| `reference.jpg` | Rendered compare reference | Never receives GPS. It is a derived rendering product representing frozen overlay geometry; writing GPS here would misrepresent the file's origin. |
+| `reference-original.jpg` | Re-encoded, EXIF-oriented bitmap of the reference (not a byte copy; source EXIF is not carried over) | Reference GPS EXIF re-written from the extracted `ReferenceImageMetadata` coordinates (latitude, longitude, altitude when present) only when Recreation Guidance was ON at capture and the reference had extracted GPS coordinates. Otherwise no GPS. Not affected by the originals metadata removal setting. |
+| `reference-source-original.<ext>` | Byte copy of the selected source file (setting OFF) | Setting OFF (default): original source EXIF unchanged, including any GPS — independent of Recreation Guidance. Setting ON: re-encoded without metadata where possible; for formats that cannot be decoded the file is stored as-is with `originals.referenceSourcePreservation = "not_possible"`, so source metadata including GPS may remain (`SESSION_ORIGINALS_PRIVACY_V1.md`). |
+| `branding-handle.png` (optional) | Normalized logo asset | Metadata-clean: no EXIF, GPS, XMP, IPTC (`SETTINGS_UX_V1.md`, Branding). Listed in `files.brandingHandle` only when branding was applied. |
+| `metadata.json` | Structured session metadata | `captureLocation` only with capture-time geotagging; `referenceLocation` only when Recreation Guidance was ON at capture and the reference had extracted GPS coordinates. Not affected by the originals metadata removal setting. |
 
-**`metadata.json`:**
-Structured GPS fields added in schema version 3. Both GPS fields are independently optional. See schema below.
+The originals metadata removal setting therefore does **not** remove location data from every session file: it affects only `capture-original.jpg` and `reference-source-original.<ext>`.
 
-## metadata.json Schema v3
+## metadata.json GPS Fields (introduced in schema v3)
+
+The GPS fields were introduced in schema version 3 and are unchanged in all later versions. The current schema version written by `SessionStorage` is **6**; the complete current schema is defined in `SESSION_METADATA_V1.md` (§6.7) and `SESSION_BRANDING_V1.md` (§9). The example below is the historical v3 format, shown only to illustrate the GPS fields; it is not the current file layout.
 
 GPS fields are optional. Missing fields are valid state. Parsers must not fail on absent GPS data. The schema remains forward-compatible — unknown fields are ignored.
 
@@ -209,7 +251,7 @@ GPS fields are optional. Missing fields are valid state. Parsers must not fail o
 
 `captureLocation` is present when GPS was active and a fresh fix (see §6 "Location Freshness Contract") was available at the capture trigger.
 
-`referenceLocation` is present when the reference image contained GPS EXIF data that was successfully extracted.
+`referenceLocation` is present when Recreation Guidance was ON at capture and the reference image contained GPS EXIF data that was successfully extracted. It may additionally contain an optional `altitude` (not shown in the example).
 
 `fixTimestampMs` is the timestamp of the GPS fix itself (`Location.getTime()`), not the device capture time.
 
@@ -237,12 +279,14 @@ The freeze happens in `CameraViewModel.tryStartCapture()`, the actual capture tr
 
 Only a fresh fix is frozen. If no fresh fix is available at the trigger, `gpsSnapshot` is null and the capture is saved without GPS EXIF and without `captureLocation`.
 
+A snapshot can exist only while GPS is active, i.e. while all four GPS activation conditions (§9) hold — Recreation Guidance ON, `ACCESS_FINE_LOCATION` granted, CameraScreen visible, and a reference image with successfully extracted GPS coordinates. A photo taken with Recreation Guidance ON but without such a reference (or without a fresh fix at the trigger) is never geotagged. Enabling the Settings toggle alone does not cause every photo to receive GPS metadata.
+
 ## Location Freshness Contract
 
 (Issue #11, 2026-12-04.) A device location fix is used — for guidance display and for capture-time geotagging alike — only while it is fresh:
 
 - **Time base:** the monotonic `Location.getElapsedRealtimeNanos()`, compared with `SystemClock.elapsedRealtimeNanos()`. Wall-clock `Location.getTime()` is never used for freshness because it is not monotonic (system clock changes would corrupt it). `getTime()` remains the source of `fixTimestampMs` and the EXIF GPS date/time.
-- **Maximum age: 30 seconds.** A fix is fresh when `0 ≤ age ≤ 30 s`; exactly 30 s is fresh, 30 s + 1 ns is stale. 30 s matches Android's own definition of a "current" location (`MAX_CURRENT_LOCATION_AGE_MS` in AOSP `LocationProviderManager`) and covers several 8 s update intervals.
+- **Maximum age: 30 seconds.** A fix is fresh when `0 ≤ age ≤ 30 s`; exactly 30 s is fresh, 30 s + 1 ns is stale. The 30 s limit is a SameView product decision (Issue #11). It is informed by the AOSP implementation's notion of a "current" location (`MAX_CURRENT_LOCATION_AGE_MS` in AOSP `LocationProviderManager`) and covers several 8 s update intervals; it is not a universal Android API contract and not a Google Play requirement.
 - **Invalid timestamps:** a fix with `elapsedRealtimeNanos ≤ 0`, or one in the future relative to the clock (e.g. from before a reboot), is never fresh. Each provider's candidate is validated individually, so an invalid or stale candidate never hides a valid one from the other provider.
 - **Initial value:** a `getLastKnownLocation()` fix is used as the starting value only if it is fresh (newer of the fresh GPS/NETWORK fixes).
 - **Live updates:** an update is accepted only if it is fresh and strictly newer than the current fix; an older fix never replaces a newer valid one. Callbacks arriving after GPS deactivation are ignored.
@@ -264,7 +308,7 @@ GpsSnapshot (optional, null when GPS is unavailable or disabled):
   longitude: Double
   altitude: Double?        // null when not available from the fix
   accuracyMeters: Float?   // null when not reported by the location provider
-  provider: String?        // "gps" / "network" / "passive"; null if not set by the provider
+  provider: String?        // "gps" or "network" (the only providers SameView requests or reads, §9); null if not set
   fixTimestampMs: Long?    // Location.getTime(); null when getTime() returns 0
 ```
 
@@ -298,7 +342,7 @@ The North-up bearing arrow from the original V1 implementation has been removed 
 
 ### Live direction arrow ON: device-relative bearing arrow
 
-When Live direction arrow is ON, a device-relative bearing arrow is shown in the chip, pointing toward the reference location relative to the direction the device camera is facing. The arrow is computed as:
+When Live direction arrow is ON, a device-relative bearing arrow is shown in the chip, pointing toward the reference location relative to the direction the device camera is facing. Two independent update sources feed it: the GPS-derived geographic bearing (updated with GPS fixes, like the distance) and the sensor-derived device heading (updated with rotation-vector sensor events, see "Sensor-driven arrow updates" below). The arrow is computed as:
 
 ```text
 displayBearing = (geographicBearing − deviceHeading + 360°) % 360°
@@ -316,6 +360,10 @@ Arrow meaning: 0° = the device camera is pointing toward the reference location
 `TYPE_ROTATION_VECTOR` requires magnetometer hardware. On devices where `getDefaultSensor(TYPE_ROTATION_VECTOR)` returns null, the arrow is not shown even when Live direction arrow is ON. The chip falls back to distance-only display (same appearance as Live direction arrow OFF). No error is shown to the user.
 
 Magnetometer quality varies across the Android device ecosystem and is affected by environmental interference (metal structures, vehicles, power infrastructure). The Live direction arrow setting description communicates this limitation to the user.
+
+### Sensor-driven arrow updates (current implementation, documented 2026-12-14)
+
+The device heading comes from `CompassProvider` (`TYPE_ROTATION_VECTOR`, registered with `SENSOR_DELAY_UI`). Every sensor event passes a low-pass filter with shortest-path interpolation (smoothing factor 0.15, `CameraViewModel`) and then redraws the arrow with the last GPS-derived geographic bearing. The arrow therefore follows device rotation between GPS updates; it is not limited to the GPS update interval. The stability rules in "UI Update Behavior and Stability Rules" below were written for GPS-derived values; how they apply to the sensor-driven arrow is an open product question (see the deviations listed there).
 
 ### Future: sensor accuracy feedback
 
@@ -352,9 +400,13 @@ Rationale: When GPS accuracy is ±10m, a distance reading of 15m is within measu
 **Neutral** (no color, inactive presentation):
 `accuracyMeters > 100m`, or no GPS fix available, or no fresh fix available (older than 30 s; see §6 "Location Freshness Contract")
 
+**Undefined band (open, Issue #22):** the rules above do not cover `50m < accuracyMeters ≤ 100m` combined with `max(20m, 2 × accuracyMeters) < distance ≤ 100m`. The current implementation (`GuidanceComputer.computeProximityColor()`) returns a neutral color for this case while the chip stays in the informative state, so the distance is shown without a color accent. This presentation is not a specified state; the intended behavior requires a product decision.
+
+**Missing accuracy (open, Issue #22):** the rules assume every fix reports an accuracy. The current implementation passes `Location.getAccuracy()` without checking `hasAccuracy()`; a fix without accuracy would be evaluated as 0 m. Fixes delivered by the Android GPS/NETWORK providers are expected to always carry an accuracy, so this is a latent gap rather than an observed defect. The intended handling (proposal: neutral) requires a product decision. The capture snapshot already stores a missing accuracy as null (§6).
+
 ## UI Update Behavior and Stability Rules
 
-The guidance chip must not update more frequently than the GPS update interval (8–10 seconds). Updates driven by GPS position noise — which can produce bearing and distance changes even when the user is stationary — must not cause visible UI oscillation.
+The guidance chip must not update more frequently than the GPS update interval (8–10 seconds; implemented provider request interval: 8 s, §9). Updates driven by GPS position noise — which can produce bearing and distance changes even when the user is stationary — must not cause visible UI oscillation.
 
 **Minimum update thresholds:**
 Small changes below the following thresholds are ignored for display purposes to prevent unnecessary UI updates:
@@ -369,6 +421,14 @@ State transitions (neutral → informative, informative → neutral, color chang
 
 **No continuous animations:**
 The element is visually static between GPS updates. No pulsing, no spinning, no animated elements when waiting for a fix. The neutral state uses a static presentation.
+
+**Verified implementation deviations (open, Issue #22; documented 2026-12-14):**
+The rules above remain the normative product intent. The current implementation deviates from them as follows; none of these is changed by this document, and each requires a product decision before any implementation change:
+
+- **Aggregate update frequency:** both providers are requested with an 8 s interval each (§9), and the freshness job can additionally refresh from the provider caches (§6). The chip can therefore update more often than once per 8 s. No aggregate rate limit is implemented.
+- **Mixed-provider quality selection:** a fresh, strictly newer NETWORK fix replaces a more accurate GPS fix (§9 "Provider Selection"). Whether this causes visible distance jumps has not yet been observed; device observation is part of Issue #14. Color hysteresis keeps the stable color when raw colors alternate.
+- **Distance threshold:** implemented as 2 m (`DISTANCE_UPDATE_THRESHOLD_M`). It suppresses small noise but not jumps between GPS and NETWORK positions.
+- **Bearing threshold:** the 5° threshold (`BEARING_UPDATE_THRESHOLD_DEG`) compares the new geographic bearing with the previous state's bearing, which already holds the device-relative display value. It is therefore effectively inactive; a code comment in `CameraViewModel.recomputeGuidanceState()` records this as an accepted trade-off, but no product decision records it. With Live direction arrow ON, arrow stability is provided by the sensor smoothing described in §7 "Sensor-driven arrow updates", not by the 5° rule.
 
 ## Chip Position
 
@@ -396,13 +456,13 @@ Optional quiet detail: a "Location: Not available" text entry may appear in the 
 
 The guidance chip is visible in a neutral/inactive presentation: GPS indicator icon only, no bearing arrow, no distance value, no proximity color. This indicates the GPS feature is active and waiting for a fix. No error message. No "GPS signal lost" text.
 
-## State: Recreation Guidance is ON — Fix Exists — Accuracy Poor (> 80–100m)
+## State: Recreation Guidance is ON — Fix Exists — Accuracy Poor (> 100m)
 
-The guidance chip remains in neutral/inactive presentation. No distance value is displayed. No accuracy number is shown to the user. The chip communicates "active but not yet precise enough" without technical language.
+The guidance chip remains in neutral/inactive presentation. No distance value is displayed. No accuracy number is shown to the user. The chip communicates "active but not yet precise enough" without technical language. The threshold is the explicit neutral rule in §7 (`accuracyMeters > 100m`, `GuidanceComputer.NEUTRAL_ACCURACY_THRESHOLD_M`).
 
-## State: Recreation Guidance is ON — Fix Good (≤ ~80m accuracy)
+## State: Recreation Guidance is ON — Fix Good (≤ 100m accuracy)
 
-Full guidance chip: bearing arrow (suppressed when distance < 15–20m) + distance value + proximity color. This is the informative state.
+Full guidance chip: bearing arrow (suppressed when distance < 15–20m) + distance value + proximity color per §7. This is the informative state. For the band without a defined color (`50m < accuracyMeters ≤ 100m`), see §7 "Undefined band".
 
 ## State: Fix Lost (entered building, tunnel, or signal blocked)
 
@@ -456,9 +516,19 @@ Additional safety net (Issue #13): when `CameraViewModel` is cleared while GPS i
 
 ## Update Parameters
 
-- Minimum time interval between updates: 8000–10000ms
-- Minimum distance threshold: 3–5m (updates only when the user has meaningfully moved)
+- Requested per provider (`LocationProvider.MIN_INTERVAL_MS` / `MIN_DISTANCE_M`): minimum time interval 8000 ms and minimum distance 3 m, for `GPS_PROVIDER` and for `NETWORK_PROVIDER` each (updates only when the user has meaningfully moved). The original design range was 8–10 s / 3–5 m; the implemented values are 8 s / 3 m.
+- These are provider request parameters, not the aggregate guidance update frequency: with two providers plus the cache-based freshness refresh (§6), guidance can update more often than once per 8 s (see §7 "Verified implementation deviations").
 - Initial value: `LocationManager.getLastKnownLocation()` is used as an immediate starting value before the first live update arrives, only if that fix is fresh (§6 "Location Freshness Contract")
+
+## Provider Selection (current implementation, documented 2026-12-14)
+
+- Both `GPS_PROVIDER` and `NETWORK_PROVIDER` are requested with the same parameters. There is no "GPS primary / NETWORK fallback" logic.
+- **Live updates:** a fix from either provider replaces the current fix if it is fresh and strictly newer (monotonic timestamp, §6). Accuracy and provider are not compared.
+- **Initial value:** the newest valid fresh fix of the two provider caches.
+- **Expiry refresh and capture-trigger refresh:** a fresh cached fix from the same provider as the expired fix is preferred, otherwise a fresh cached fix from the other provider.
+- The fix used for guidance is also the fix frozen for capture-time geotagging (§6); no accuracy restriction applies to geotagging.
+
+This accuracy-independent replacement strategy is the verified current behavior, not a confirmed final product decision. Provider quality selection (e.g. whether a NETWORK fix may replace a fresh, more accurate GPS fix for guidance and/or geotagging) is an unresolved design question tracked in Issue #22.
 
 ## No Background Location
 
@@ -482,19 +552,24 @@ The GPS Recreation System is controlled by two settings.
 
 **When OFF:**
 
-- No active GPS/location updates
-- Location permission is not used
-- No GPS EXIF written to new captures
-- No `captureLocation` in `metadata.json`
+- No active device location updates; location permission is not used
+- No capture-time geotagging: no GPS EXIF written to the gallery image, `capture.jpg` or (therefore) `capture-original.jpg`, and no reference GPS written to `reference-original.jpg`
+- No `captureLocation` and no `referenceLocation` in `metadata.json`
 - No guidance chip on CameraScreen
-- No location-related behavior of any kind
+- No Smart SAF Fallback dialog
 - Live direction arrow sub-toggle is shown but disabled
+
+Not affected by the toggle:
+
+- Existing location metadata in a selected reference image is still read passively as part of the reference image metadata (§4 "Device Location vs. Image Location Metadata").
+- `reference-source-original.<ext>` keeps the source file's metadata, including any GPS, unless the originals metadata removal setting is ON and removal is possible for the format (§5).
+- Disabling the toggle does not remove location data from existing sessions or from existing source files.
 
 **When ON:**
 
-- GPS activates when all lifecycle conditions are met (see section 9)
-- New captures receive GPS EXIF when a fresh fix is available at capture time (§6)
-- `metadata.json` receives `captureLocation` when a fresh fix is available
+- GPS activates when all four activation conditions are met (see section 9), including a reference image with successfully extracted GPS coordinates
+- An accepted capture receives GPS EXIF and `captureLocation` only while GPS is active and a fresh fix is available at the capture trigger (§6). Photos taken without a GPS-tagged reference, or without a fresh fix, are not geotagged.
+- `referenceLocation` and the reference GPS in `reference-original.jpg` are written when the reference has extracted GPS coordinates (§5)
 - Guidance chip is available on CameraScreen when reference GPS exists and current fix is available
 - Live direction arrow sub-toggle becomes active
 
@@ -502,7 +577,7 @@ The GPS Recreation System is controlled by two settings.
 
 **Label:** Live direction arrow
 
-**Description shown to user:** Uses device sensors to point toward the reference location. Always stay aware of your surroundings.
+**Description shown to user** (`settings_live_direction_arrow_description`): Uses device sensors to show an approximate direction to the reference location. Accuracy depends on your device and surroundings. Always stay aware of your surroundings.
 
 **Default:** OFF
 
@@ -562,11 +637,29 @@ Settings → GPS Guidance category (Category 4 as reserved in `SETTINGS_UX_V1.md
 GPS Recreation is entirely local and offline. The following rules govern GPS Recreation specifically and are unaffected by SameView's separately approved Hosted Comparison network capability — see "Hosted Comparison exception" below.
 
 - No GPS data is transmitted over any network by GPS Recreation. GPS Recreation itself requires no INTERNET permission and makes no network calls.
+- Continuous foreground location updates are used for recreation guidance and capture-time geotagging. No location history or movement profiles are recorded. No background location access or automatic transmission of location data (§3 "Continuous Foreground Location Updates").
 - No location history is stored. Only the GPS fix at the moment of capture is persisted in that session's files.
+- Location data leaves the device only through user-initiated actions outside the GPS Recreation System: the gallery photo handled by other apps, or a session backup ZIP written to a user-chosen destination (`SESSION_BACKUP_EXPORT_V1.md`). App-generated exports (share images, comparison videos) and DeinWackelbild transfer images contain no GPS metadata.
 - Session data (including `metadata.json` with GPS fields) is excluded from Android Auto Backup and device transfer via existing `backup_rules.xml` and `data_extraction_rules.xml` exclusions covering the `sessions/` directory.
 - The "Recreation guidance" toggle gives the user complete control over whether the GPS chip is ever used.
 - Reading GPS EXIF from a reference image is a passive file metadata read that requires no location permission.
 - EXIF GPS in saved photos reflects only the capture location at the exact moment of shutter press: only a fix that is fresh at the capture trigger (at most 30 s old, §6) is written; otherwise no GPS is written.
+
+## Approved online features — status (2026-12-14)
+
+| Feature | Status | Location data |
+| --- | --- | --- |
+| Hosted Comparison | Approved architectural exception (`CLAUDE_PROJECT_INSTRUCTION.md`, 2026-08-19 addendum); **not implemented**. | Requirements for a future implementation: see "Hosted Comparison exception" below. |
+| DeinWackelbild V1 order flow | Approved (2026-08-28 addendum); **implemented** on `main` and user-reachable since Block 11 (2026-09-04); part of the upcoming release 1.1, **not part of the published production version 1.0**. | See "DeinWackelbild V1" below. |
+
+Statements about one feature must not be read as implementation claims for the other.
+
+## DeinWackelbild V1
+
+- The order transfer contains two freshly prepared JPEGs and minimal technical order values; no `captureLocation`, `referenceLocation` or other session metadata is sent.
+- Image sources (`WackelbildPrintRenderer`): the HQ capture side is decoded from `capture-original.jpg` and the HQ reference side from `reference-original.jpg`; the frozen-pair fallback decodes `capture.jpg` and `reference.jpg`. These local sources may contain GPS EXIF (§5).
+- Every transfer image is a fresh `Bitmap.compress()` JPEG with no EXIF write; source metadata including GPS is therefore not carried over. The absence of GPS and other EXIF/device tags in both outputs and the unchanged session files are verified by instrumentation tests (`IMPLEMENTATION_NOTES.md`, DeinWackelbild Block 5).
+- The GPS Recreation System does not initiate, participate in, or supply data for this transfer, and GPS Recreation itself uses no INTERNET permission.
 
 ## Hosted Comparison exception
 
@@ -586,7 +679,8 @@ The following must never be implemented by the GPS Recreation System, regardless
 - No map view, map tile rendering, or map-adjacent visualization
 - No route calculation or step-by-step navigation
 - No address, neighborhood, or place-name resolution (forward or reverse geocoding)
-- No real-time location tracking or location history logging
+- No location history logging, no movement profiles, no recording or persistence of the continuous foreground location updates (only the capture-time `GpsSnapshot` is persisted, §6)
+- No automatic transmission of location data
 - No geofencing or proximity-based triggers beyond the guidance chip
 - No background location access or `BACKGROUND_LOCATION` permission
 - No automatic overlay adjustment based on GPS data
@@ -600,7 +694,7 @@ The following must never be implemented by the GPS Recreation System, regardless
 - No Bluetooth or WiFi location scanning beyond standard Android `LocationManager`
 - No modification of saved session GPS data after session save is complete
 
-These rules govern the GPS Recreation System and its own location data. They do not prohibit the separately approved Hosted Comparison feature's privacy-sanitized image upload (see §11 "Hosted Comparison exception"), which does not involve the GPS Recreation System supplying, sharing, or uploading location data.
+These rules govern the GPS Recreation System and its own location data. They do not prohibit the separately approved Hosted Comparison feature's privacy-sanitized image upload (see §11 "Hosted Comparison exception"; not implemented) or the implemented DeinWackelbild V1 transfer of metadata-free images (see §11 "DeinWackelbild V1"), neither of which involves the GPS Recreation System supplying, sharing, or uploading location data.
 
 ---
 
@@ -609,7 +703,7 @@ These rules govern the GPS Recreation System and its own location data. They do 
 The current architecture preserves compatibility for future work without requiring changes to the Compare rendering pipeline:
 
 - Re-alignment workflows using `referenceLocation` from `metadata.json` to locate the original shooting position
-- Export workflows that embed `captureLocation` GPS data — the V1 session backup export is the first implementation of this. `captureLocation`, `referenceLocation`, and all GPS EXIF tags in `capture.jpg` and `reference-original.jpg` are included unchanged in every session backup. See `SESSION_BACKUP_EXPORT_V1.md` for the complete specification.
+- Export workflows that embed `captureLocation` GPS data — the V1 session backup export is the first implementation of this. Every session backup contains all files declared in the session's `files` block plus `metadata.json`, byte-for-byte; all location data present in them is included unchanged: `captureLocation` and `referenceLocation`, and GPS EXIF in `capture.jpg`, `capture-original.jpg`, `reference-original.jpg` and `reference-source-original.<ext>` where present (§5). See `SESSION_BACKUP_EXPORT_V1.md` for the complete specification.
 - Optional local-only grouping of sessions by approximate capture location within the Compare Library
 - Optional per-session accuracy display showing the distance between capture location and reference location, using locally stored metadata only
 
@@ -624,5 +718,7 @@ These directions are all additive to the current architecture.
 | `COMPARE_SESSION_RENDERING_V1.md` | Defines the rendering pipeline. GPS must never enter it. `GpsSnapshot` is not a rendering input. |
 | `CAMERA_WORKFLOW_UX_V1.md` | Defines CameraScreen layout and hint zones. GPS chip placement must not conflict with the Top-Left Hint Zone (section 12). |
 | `SETTINGS_UX_V1.md` | Reserves Settings Category 4 for GPS Guidance. The single "Recreation guidance" toggle is defined in this document. |
-| `CLAUDE_PROJECT_INSTRUCTION.md` | Defines the allowed permission set. `ACCESS_FINE_LOCATION` is added when GPS Recreation is implemented. |
-| `IMPLEMENTATION_NOTES.md` | Tracks implementation state. GPS Recreation Blocks 1–7 (Reference EXIF extraction, Settings, Permission flow, LocationProvider, Guidance computation, Guidance Chip UI, Smart SAF Fallback, Capture GPS Freeze + EXIF Writing) are implemented. Block 8 (additional EXIF tags, test hardening) is open. |
+| `CLAUDE_PROJECT_INSTRUCTION.md` | Defines the allowed permission set, including `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` and `ACCESS_MEDIA_LOCATION` (§4). |
+| `IMPLEMENTATION_NOTES.md` | Tracks implementation state. GPS Recreation Blocks 1–8 (Reference EXIF extraction, Settings, Permission flow, LocationProvider, Guidance computation, Guidance Chip UI, Smart SAF Fallback, Capture GPS Freeze + EXIF Writing, additional EXIF tags and test hardening) are implemented, plus the location freshness contract (Issue #11) and the ViewModel cleanup safety net (Issue #13). |
+| `SESSION_ORIGINALS_PRIVACY_V1.md` | Defines the originals metadata removal setting; it affects only `capture-original.jpg` and `reference-source-original.<ext>` (§5). |
+| `SESSION_BACKUP_EXPORT_V1.md` | Defines the full-fidelity session backup, including all location data present in session files (§13). |
